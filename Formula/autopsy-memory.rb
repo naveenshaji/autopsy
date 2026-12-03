@@ -5,8 +5,8 @@ class AutopsyMemory < Formula
 
   desc "Local-first Falkor-backed memory layer and CLI for coding agents"
   homepage "https://github.com/naveenshaji/autopsy"
-  url "https://github.com/naveenshaji/autopsy/archive/refs/tags/v0.1.38.tar.gz"
-  sha256 "b57d542138d6646f010cc959a09f9434715a848c85312ac24b8288838302b23e"
+  url "https://github.com/naveenshaji/autopsy/archive/refs/tags/v0.1.39.tar.gz"
+  sha256 "45836d0410d5fafcfc2dcf3e4ea58e8aa665200958432761f08abb333c2c92af"
   license "Apache-2.0"
 
   depends_on arch: :arm64
