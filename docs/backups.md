@@ -6,10 +6,59 @@ history, repository lineage, and stored metadata. A backup made before a write i
 never treated as covering that write simply because it is recent.
 
 Snapshots use unique names, compact JSON, atomic publication, durable file flushes,
-and SHA-256 sidecars (`.json.sha256`). Existing backup files are never overwritten
-or automatically removed. Monitor available disk space as the archive grows.
+and SHA-256 sidecars (`.json.sha256`). Existing backup files are never overwritten.
 Legacy JSON backups remain supported. Search indexes and embeddings are derived
 data and can be regenerated after recovery.
+
+## How many backups are kept
+
+From 0.1.39, Autopsy deletes old backups by itself so the folder cannot fill the
+disk. After each new backup it keeps:
+
+| What | How many |
+| --- | --- |
+| The newest | 5 |
+| One per hour | last 6 hours that have a backup |
+| One per day | last 14 days that have a backup |
+| One per week | last 8 weeks that have a backup |
+| One per month | last 6 months that have a backup |
+| Made by you with `autopsy backup`, or by `repair-ids` | newest 10 |
+
+One backup can fill several of these slots. On top of that, no backup older than
+180 days is kept, and all of them together may use 2 GB. Over 2 GB, Autopsy first
+drops the ones closest together in time.
+
+These rules come first, whatever the age or size:
+
+- The 3 newest restorable backups are never deleted.
+- Every backup that is kept must pass the restore checks before anything is
+  deleted. A backup that fails never replaces a good one. Checking takes a few
+  seconds per write at most, so a large folder is cleaned up over several writes.
+- If the newest backup is less than half the size of an earlier one, the 3 newest
+  larger ones stay, in case memory was lost.
+- Each memory graph is counted separately.
+
+Autopsy only deletes files it named itself and whose sidecar still matches. It never
+deletes files you renamed, files written with `--output` somewhere else, or iCloud
+copies. To keep one backup forever, or everything in the folder, add an empty file:
+
+```sh
+touch <backup>.json.keep   # this backup
+touch Backups/.keep        # the whole folder
+```
+
+```sh
+autopsy backup --prune --dry-run   # show what would be deleted
+autopsy backup --prune             # check everything and clean up now
+autopsy backup --status            # shows the limits too
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `AUTOPSY_BACKUP_MAX_TOTAL_MB` | `2048` | Size limit. `0` means no size limit. |
+| `AUTOPSY_BACKUP_MAX_AGE_DAYS` | `180` | Age limit. `0` means no age limit. |
+| `AUTOPSY_BACKUP_RETENTION` | on | `0` turns automatic deletion off. |
+| `AUTOPSY_AUTO_BACKUP_MIN_INTERVAL_SECONDS` | `0` | Shortest time between automatic backups. `0` makes one after every write. |
 
 ## Enable iCloud Drive copies
 
@@ -44,7 +93,8 @@ autopsy backup --disable-icloud
 ```
 
 Retry copies the latest valid local snapshot without opening FalkorDB. Disabling
-future copies preserves every existing local and iCloud file. Keep each JSON file
+future copies preserves every existing local and iCloud file. iCloud copies are not
+limited, because several computers can share one folder: delete old ones yourself. Keep each JSON file
 with its `.sha256` sidecar when transferring a backup.
 
 ## Restore without losing the current graph

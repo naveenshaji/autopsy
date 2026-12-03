@@ -188,7 +188,8 @@ autopsy restore ~/Library/Application\ Support/Autopsy/Backups/<backup>.json --d
 
 Backups include memory history, source episodes, and repository lineage. Each
 successful memory write creates a new local recovery snapshot in the data
-directory's `Backups` folder. On macOS, opting into iCloud also copies snapshots
+directory's `Backups` folder, and old ones are deleted within
+[safe limits](docs/backups.md#how-many-backups-are-kept). On macOS, opting into iCloud also copies snapshots
 to iCloud Drive with SHA-256 verification. A verified local
 iCloud Drive copy does not confirm Apple's server upload. See
 [backup and recovery](docs/backups.md) for status, retries, and restore steps.

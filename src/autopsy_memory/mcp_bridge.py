@@ -188,7 +188,8 @@ def source_fingerprint() -> str:
     parts: list[str] = []
     paths = script_paths()
     paths["backups"] = paths["tool"].parent / "backups.py"
-    for name in ("script", "worker", "tool", "backups"):
+    paths["backup_retention"] = paths["tool"].parent / "backup_retention.py"
+    for name in ("script", "worker", "tool", "backups", "backup_retention"):
         path = paths[name]
         try:
             stat = path.stat()
