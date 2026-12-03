@@ -324,6 +324,8 @@ def build_parser(
     backup_parser.add_argument("--limit", type=int, default=0, help="Maximum number of items to export. Default exports all matching items.")
     backup_parser.add_argument("--include-operational", action="store_true", help="Include workspace/repository/thread/worktree/branch nodes.")
     backup_parser.add_argument("--status", action="store_true", help="Show local backup and iCloud mirror status without opening the memory runtime.")
+    backup_parser.add_argument("--prune", action="store_true", help="Apply the backup limits now, after checking that every kept backup can be restored. Does not open the memory runtime.")
+    backup_parser.add_argument("--dry-run", action="store_true", help="With --prune, only report what would be deleted.")
     cloud_options = backup_parser.add_mutually_exclusive_group()
     cloud_options.add_argument("--enable-icloud", action="store_true", help="Persistently enable verified iCloud Drive copies for manual and automatic backups.")
     cloud_options.add_argument("--disable-icloud", action="store_true", help="Disable future iCloud copies without deleting any backups.")

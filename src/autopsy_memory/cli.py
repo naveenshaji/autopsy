@@ -5,6 +5,7 @@ import copy
 import contextlib
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -30,6 +31,7 @@ except ImportError:  # pragma: no cover - fcntl is expected on supported macOS i
 
 from .cli_parser import CommandHandlers, build_parser as build_cli_parser, normalized_cli_args
 from . import backups as backup_storage
+from . import backup_retention
 from . import claude_code as claude_code_sessions
 from . import onnx_models
 from . import context_state
@@ -17686,8 +17688,21 @@ def cmd_backup(args: argparse.Namespace) -> None:
         backup_storage.configure_icloud_backup(
             app_support=APP_SUPPORT_DIR_DEFAULT, enabled=enable, directory=directory,
         )
+    prune = bool(getattr(args, "prune", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run and not prune:
+        fail("backup --dry-run requires --prune", 2)
+    if prune:
+        # Checks every snapshot it keeps, so a large folder can take a few minutes the first time.
+        report = backup_retention.prune_backups(
+            app_support=APP_SUPPORT_DIR_DEFAULT, validate=backup_is_restorable, dry_run=dry_run,
+        )
+        print(json.dumps({"retention": report, "limits": backup_retention.describe_limits()}, indent=2))
+        if report["status"] == "error":
+            raise SystemExit(1)
+        return
     if bool(getattr(args, "status", False)) or disable:
-        print(json.dumps({"backup": latest_backup_status(), "icloud": backup_storage.icloud_backup_status(app_support=APP_SUPPORT_DIR_DEFAULT)}, indent=2))
+        print(json.dumps({"backup": latest_backup_status(), "limits": backup_retention.describe_limits(), "icloud": backup_storage.icloud_backup_status(app_support=APP_SUPPORT_DIR_DEFAULT)}, indent=2))
         return
     if bool(getattr(args, "retry_icloud", False)):
         retry_output = getattr(args, "output", None)
@@ -17714,12 +17729,28 @@ def cmd_backup(args: argparse.Namespace) -> None:
         payload, app_support=APP_SUPPORT_DIR_DEFAULT, output=getattr(args, "output", None),
     )
     receipt["icloud"] = backup_storage.mirror_backup_to_icloud(Path(receipt["written"]), app_support=APP_SUPPORT_DIR_DEFAULT)
+    if not getattr(args, "output", None):
+        receipt["retention"] = backup_retention.prune_after_write(
+            app_support=APP_SUPPORT_DIR_DEFAULT, validate=backup_is_restorable,
+        )
     print(json.dumps(receipt, indent=2))
     if receipt["icloud"].get("status") == "error":
         raise SystemExit(1)
 
 
-_LAST_AUTO_BACKUP_AT: float | None = None
+def backup_is_restorable(path: Path) -> bool:
+    # The restore checks explain a bad file on stderr; a routine clean-up should not.
+    with contextlib.redirect_stderr(io.StringIO()):
+        summary = restore_input_summary_or_error(str(path), include_operational=True)
+    return bool(summary.get("valid"))
+
+
+def newest_backup_time() -> float:
+    newest = 0.0
+    for path in (APP_SUPPORT_DIR_DEFAULT / "Backups").glob("autopsy-memory-*.json"):
+        with contextlib.suppress(OSError):  # another process may have just pruned it
+            newest = max(newest, path.stat().st_mtime)
+    return newest
 
 
 def auto_backup_after_write_enabled() -> bool:
@@ -17756,17 +17787,13 @@ def maybe_auto_backup_after_write(graph, workspace: dict[str, Any], *, reason: s
     # state instead of rereading yesterday's full backup on every mutation.
     # Hosts that write often from re-derivable sources (a transcript importer) can
     # cap how often that happens with AUTOPSY_AUTO_BACKUP_MIN_INTERVAL_SECONDS.
-    global _LAST_AUTO_BACKUP_AT
     try:
         min_interval = float(os.environ.get("AUTOPSY_AUTO_BACKUP_MIN_INTERVAL_SECONDS") or 0)
     except ValueError:
         min_interval = 0.0
     if min_interval > 0:
-        if _LAST_AUTO_BACKUP_AT is None:
-            newest = max((p.stat().st_mtime for p in (APP_SUPPORT_DIR_DEFAULT / "Backups").glob("autopsy-memory-*.json")),
-                         default=0.0)
-            _LAST_AUTO_BACKUP_AT = newest
-        age = time.time() - _LAST_AUTO_BACKUP_AT
+        # Look every time: another process may have made a backup since this one last did.
+        age = time.time() - newest_backup_time()
         if age < min_interval:
             return {"enabled": True, "status": "skipped", "reason": "latest_backup_fresh",
                     "validation": {"valid": True}, "next_in_s": round(min_interval - age)}
@@ -17777,12 +17804,16 @@ def maybe_auto_backup_after_write(graph, workspace: dict[str, Any], *, reason: s
             workspace=workspace,
             include_operational=True,
         )
-        receipt = backup_storage.write_backup_snapshot(payload, app_support=APP_SUPPORT_DIR_DEFAULT, output=output)
+        receipt = backup_storage.write_backup_snapshot(
+            payload, app_support=APP_SUPPORT_DIR_DEFAULT, output=output, origin=backup_retention.AUTOMATIC_ORIGIN,
+        )
         summary = restore_input_summary_or_error(str(output), include_operational=True)
         valid = bool(summary.get("valid"))
-        if valid:
-            _LAST_AUTO_BACKUP_AT = time.time()
         mirror = backup_storage.mirror_backup_to_icloud(output, app_support=APP_SUPPORT_DIR_DEFAULT) if valid else {"status": "not_attempted"}
+        # Also after an invalid snapshot, or a fault that makes every one invalid would fill the disk.
+        retention = backup_retention.prune_after_write(
+            app_support=APP_SUPPORT_DIR_DEFAULT, validate=backup_is_restorable, verified=output if valid else None,
+        )
         return {
             "enabled": True,
             "status": "created" if valid else "invalid",
@@ -17791,6 +17822,7 @@ def maybe_auto_backup_after_write(graph, workspace: dict[str, Any], *, reason: s
             "bytes": receipt["bytes"],
             "sha256": receipt["sha256"],
             "icloud": mirror,
+            "retention": {key: retention[key] for key in ("status", "removed", "kept", "error") if key in retention},
             "validation": {
                 "valid": valid,
                 "error": summary.get("error"),

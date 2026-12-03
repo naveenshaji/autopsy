@@ -138,9 +138,12 @@ def _verify_backup_snapshot(
 
 
 def write_backup_snapshot(
-    payload: dict[str, Any], *, app_support: str | Path, output: str | Path | None = None
+    payload: dict[str, Any], *, app_support: str | Path, output: str | Path | None = None, origin: str = "manual"
 ) -> dict[str, Any]:
     """Write a compact restore-compatible snapshot, then verify its sidecar.
+
+    `origin` is "automatic" for snapshots taken after a write; retention keeps the
+    others, which somebody asked for, longer.
 
     Local failures raise so callers cannot report a successful recovery copy.
     An existing explicit output path is never overwritten, even if identical.
@@ -157,6 +160,7 @@ def write_backup_snapshot(
         "bytes": len(data),
         "filename": path.name,
         "created_at": _now(),
+        "origin": origin,
     }
     manifest_path = backup_manifest_path(path)
     with _storage_lock(app_support):
@@ -277,7 +281,7 @@ def mirror_backup_to_icloud(path: str | Path, *, app_support: str | Path) -> dic
 
     Cloud failures are persisted separately from the user's settings and retain
     the previous successful receipt.  Retrying the same snapshot is idempotent.
-    No snapshot is ever pruned or replaced.
+    Copies are never pruned or replaced: several computers may share the folder.
     """
     app_support = Path(app_support).expanduser()
     source = Path(path).expanduser()
