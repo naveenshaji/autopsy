@@ -6967,9 +6967,10 @@ REPORT_DUPLICATE_AFTER_SECONDS = 5 * 60
 
 def _parse_timestamp(value: str) -> datetime | None:
     try:
-        return datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
     except ValueError:
         return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def remember_group_facts(graph, stable_keys: list[str]) -> dict[str, dict[str, Any]]:

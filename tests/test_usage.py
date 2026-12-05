@@ -374,6 +374,8 @@ class ReportRoleTests(unittest.TestCase):
         earlier_turn = {"role": "exchange", "session_title": "ContextOS · Dock fix", "ended": "2026-12-06T08:00:00Z"}
         self.assertTrue(cli.report_duplicates_worker_exchange(report, [report, same_turn]))
         self.assertFalse(cli.report_duplicates_worker_exchange(report, [report, other_worker, earlier_turn]))
+        naive = dict(same_turn, ended="2026-12-06T09:58:00")
+        self.assertTrue(cli.report_duplicates_worker_exchange(report, [naive]))
         self.assertEqual(usage.item_origin("timeline_event", "claude-code", "ContextOS · Autopsy", "report"), "contextos-report")
 
 
