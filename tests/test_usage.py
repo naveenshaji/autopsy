@@ -229,6 +229,16 @@ class WorkerRecallLoggingTests(UsageDirTestCase):
         self.assertEqual(event["results"][0]["origin"], "note")
         self.assertEqual(event["took_s"], 0.25)
 
+    def test_the_worker_does_not_attribute_requests_to_whoever_started_it(self):
+        with mock.patch.dict(os.environ, {"AUTOPSY_CLIENT_SESSION": "claude-session:starter", "CLAUDE_CODE_SESSION_ID": "starter"}):
+            cli.log_recall({"query": "q", "results": []}, surface="worker", request={})
+            cli.log_open({"stable_key": "graph-note:1", "kind": "decision"}, surface="mcp", request={"session": "claude-session:asker"})
+            cli.log_open({"stable_key": "graph-note:1", "kind": "decision"}, surface="cli")
+        recall, worker_open, cli_open = self.events()
+        self.assertNotIn("session", recall)
+        self.assertEqual(worker_open["session"], "claude-session:asker")
+        self.assertEqual(cli_open["session"], "claude-session:starter")
+
 
 class InstructionBlockTests(unittest.TestCase):
     def test_an_older_block_is_replaced_not_duplicated(self):

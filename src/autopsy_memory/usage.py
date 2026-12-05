@@ -101,9 +101,13 @@ def caller_fields() -> dict[str, str]:
     return {key: value for key, value in fields.items() if value}
 
 
-def caller_from_request(request: dict[str, Any] | None) -> dict[str, str]:
-    """Caller fields a client sent with a worker request, over this process's own."""
-    fields = caller_fields()
+def caller_from_request(request: dict[str, Any] | None, *, include_environment: bool = True) -> dict[str, str]:
+    """Caller fields a client sent with a request, over this process's own environment.
+
+    The shared worker passes ``include_environment=False``: it inherits the environment
+    of whichever agent's process started it, which says nothing about who asked now.
+    """
+    fields = caller_fields() if include_environment else {}
     for field in CALLER_FIELDS:
         value = str((request or {}).get(field) or "").strip()
         if value:

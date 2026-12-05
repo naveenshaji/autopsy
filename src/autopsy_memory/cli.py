@@ -6983,7 +6983,7 @@ def remember_group_facts(graph, stable_keys: list[str]) -> dict[str, dict[str, A
             UNWIND $keys AS key
             MATCH (node:MemoryNode {stable_key: key})
             RETURN node.stable_key, coalesce(node.session_role, ''), coalesce(node.label, ''),
-                   coalesce(node.memory_metadata, '{}'), coalesce(node.detail_content, '')
+                   coalesce(node.memory_metadata, '{}'), substring(coalesce(node.detail_content, ''), 0, 200)
             """,
             params={"keys": keys},
         ))
@@ -10524,7 +10524,7 @@ def record_feedback_items(
     """Rate several memories in one operation (one database save) and log each rating."""
     rated: list[dict[str, Any]] = []
     missing: list[str] = []
-    caller = usage_events.caller_from_request(request)
+    caller = usage_events.caller_from_request(request, include_environment=surface == "cli")
     for item in items:
         stable_key = str(item.get("stable_key") or "").strip()
         node = lookup_node_by_stable_key(graph, stable_key) if stable_key else None
@@ -10559,7 +10559,7 @@ def log_recall(payload: dict[str, Any], *, surface: str, request: dict[str, Any]
     session's own memories names that session too.
     """
     try:
-        caller = usage_events.caller_from_request(request)
+        caller = usage_events.caller_from_request(request, include_environment=surface == "cli")
         if not (request or {}).get("session") and (request or {}).get("exclude_session"):
             caller["session"] = str(request["exclude_session"])
         reply_chars = len(json.dumps(payload, default=str))
@@ -10605,7 +10605,7 @@ def log_search(
             keys=keys,
             surface=surface,
             took_s=round(float(took_s), 3) if took_s is not None else None,
-            **usage_events.caller_from_request(request),
+            **usage_events.caller_from_request(request, include_environment=surface == "cli"),
         )
     except Exception:
         return
@@ -10621,7 +10621,7 @@ def log_open(node: dict[str, Any], *, surface: str, request: dict[str, Any] | No
             kind=kind,
             origin=usage_events.item_origin(kind, str(metadata.get("source") or ""), str(metadata.get("session_title") or ""), str(metadata.get("role") or "")),
             surface=surface,
-            **usage_events.caller_from_request(request),
+            **usage_events.caller_from_request(request, include_environment=surface == "cli"),
         )
     except Exception:
         return
@@ -10646,7 +10646,7 @@ def log_write(
             relations=int(relations or 0),
             repo=Path(repository_root_path).name if repository_root_path else "",
             surface=surface,
-            **usage_events.caller_from_request(request),
+            **usage_events.caller_from_request(request, include_environment=surface == "cli"),
         )
     except Exception:
         return
