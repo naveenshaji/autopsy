@@ -40,10 +40,17 @@ Repo `./AGENTS.md` is shared by AGENTS.md-aware harnesses such as Codex, OpenCod
 The command uses managed markers and only replaces content between those markers:
 
 ```text
-<!-- AUTOPSY_MEMORY_START v1 -->
+<!-- AUTOPSY_MEMORY_START v2 -->
 ...
 <!-- AUTOPSY_MEMORY_END -->
 ```
+
+A block from an older version (`v1`) is replaced in place. `autopsy init --check`
+and `autopsy health` report `current: false` for a block that differs from the
+one this version installs; run `autopsy install` to refresh it.
+
+The global Claude Code file follows `CLAUDE_CONFIG_DIR` (`$CLAUDE_CONFIG_DIR/CLAUDE.md`)
+and the Codex file follows `CODEX_HOME` (`$CODEX_HOME/AGENTS.md`) when they are set.
 
 ## Common Modes
 

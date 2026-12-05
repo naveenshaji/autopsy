@@ -6849,9 +6849,10 @@ def build_import_claude_code_payload(
             source_kind=harness,
             timestamp=exchange_ended,
             origin=origin,
-            tags=tags + (["recap"] if exchange.get("kind") == "summary" else []),
+            tags=tags + (["recap"] if exchange.get("kind") == "summary" else ["report"] if exchange.get("kind") == "report" else []),
             metadata={
                 "source": harness,
+                "role": claude_code_exchange_role(exchange),
                 "session_id": session_id,
                 "session_title": session_title,
                 "project": project,
@@ -6878,7 +6879,7 @@ def build_import_claude_code_payload(
                 "session_key": session_key,
                 "session_index": int(exchange.get("index") or 0),
                 "started": exchange_started,
-                "role": "recap" if exchange.get("kind") == "summary" else "exchange",
+                "role": claude_code_exchange_role(exchange),
                 "sha": str(exchange.get("sha") or ""),
                 "harness": harness,
             },
@@ -6948,6 +6949,78 @@ def _cosine(left: list[float], right: list[float]) -> float:
     dot = sum(a * b for a, b in zip(left, right))
     norm = math.sqrt(sum(a * a for a in left)) * math.sqrt(sum(b * b for b in right))
     return dot / norm if norm else 0.0
+
+
+def claude_code_exchange_role(exchange: dict[str, Any]) -> str:
+    """How an imported exchange is stored: a context-compaction ``recap``, a host's
+    ``report`` of another agent's turn (ContextOS <thread-update>), or an ``exchange``."""
+    kind = str(exchange.get("kind") or "")
+    return "recap" if kind == "summary" else "report" if kind == "report" else "exchange"
+
+
+# A ContextOS orchestrator gets each worker's turn as a report; the worker's own session
+# holds the same turn in full. Recall keeps the worker's exchange and drops the report.
+REPORT_WORKER_RE = re.compile(r"^Report from worker “(.+?)”")
+REPORT_DUPLICATE_BEFORE_SECONDS = 30 * 60
+REPORT_DUPLICATE_AFTER_SECONDS = 5 * 60
+
+
+def _parse_timestamp(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def remember_group_facts(graph, stable_keys: list[str]) -> dict[str, dict[str, Any]]:
+    """Role, label, session title and times of the moments a recall is ranking (one query)."""
+    keys = [key for key in dict.fromkeys(stable_keys) if key]
+    if not keys:
+        return {}
+    try:
+        rows = result_rows(graph.query(
+            """
+            UNWIND $keys AS key
+            MATCH (node:MemoryNode {stable_key: key})
+            RETURN node.stable_key, coalesce(node.session_role, ''), coalesce(node.label, ''),
+                   coalesce(node.memory_metadata, '{}'), coalesce(node.detail_content, '')
+            """,
+            params={"keys": keys},
+        ))
+    except Exception:
+        return {}
+    facts: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        metadata = item_memory_metadata({"memory_metadata": str(row[3] or "{}")})
+        facts[str(row[0] or "")] = {
+            "role": str(row[1] or metadata.get("role") or ""),
+            "label": str(row[2] or ""),
+            "text_head": str(row[4] or "")[:200],
+            "session_title": str(metadata.get("session_title") or ""),
+            "started": str(metadata.get("started") or ""),
+            "ended": str(metadata.get("ended") or ""),
+        }
+    return facts
+
+
+def report_duplicates_worker_exchange(report: dict[str, Any], candidates: list[dict[str, Any]]) -> bool:
+    """Whether ``report`` (a worker's turn as its orchestrator saw it) has the worker's own
+    exchange for that turn among ``candidates``: same worker title, ended just before it."""
+    match = REPORT_WORKER_RE.match(report.get("text_head") or "") or REPORT_WORKER_RE.match(report.get("label") or "")
+    reported_at = _parse_timestamp(report.get("started") or "")
+    if not match or reported_at is None:
+        return False
+    worker_title = f"ContextOS · {match.group(1).strip()}"
+    for candidate in candidates:
+        if candidate.get("role") == "report" or candidate.get("session_title") != worker_title:
+            continue
+        ended = _parse_timestamp(candidate.get("ended") or candidate.get("started") or "")
+        if ended is None:
+            continue
+        gap = (reported_at - ended).total_seconds()
+        if -REPORT_DUPLICATE_AFTER_SECONDS <= gap <= REPORT_DUPLICATE_BEFORE_SECONDS:
+            return True
+    return False
 
 
 # Ratings nudge recall, never decide it: each net useful rating adds 0.05 (up to 0.1),
@@ -7106,6 +7179,12 @@ def build_remember_payload(
                 group["rerank"] = float(score)
             reranked = True
     timings["rerank_s"] = round(time.perf_counter() - clock, 3)
+    facts = remember_group_facts(graph, [group["stable_key"] for group in ranked])
+    reports = [group for group in ranked if facts.get(group["stable_key"], {}).get("role") == "report"]
+    if reports:
+        candidates = [facts[group["stable_key"]] for group in ranked if group["stable_key"] in facts]
+        duplicates = {group["stable_key"] for group in reports if report_duplicates_worker_exchange(facts[group["stable_key"]], candidates)}
+        ranked = [group for group in ranked if group["stable_key"] not in duplicates]
     feedback_scores = remember_feedback_scores(graph, [group["stable_key"] for group in ranked])
     for group in ranked:
         group["score"] = group["similarity"] + 0.25 * float(group.get("rerank") or 0.0) + (
@@ -7132,6 +7211,7 @@ def build_remember_payload(
             "project": str(metadata.get("project") or ""),
             "session_title": str(metadata.get("session_title") or ""),
             "session_id": str(metadata.get("session_id") or ""),
+            **({"role": facts[group["stable_key"]]["role"]} if facts.get(group["stable_key"], {}).get("role") in {"report", "recap"} else {}),
             "files": list(metadata.get("files") or [])[:12],
             "score": round(group["score"], 4),
             "similarity": round(group["similarity"], 4),
@@ -10462,7 +10542,7 @@ def record_feedback_items(
             rating=rating,
             reason=summary_snippet(reason, limit=300) if reason else "",
             kind=kind,
-            origin=usage_events.item_origin(kind, str(metadata.get("source") or ""), str(metadata.get("session_title") or "")),
+            origin=usage_events.item_origin(kind, str(metadata.get("source") or ""), str(metadata.get("session_title") or ""), str(metadata.get("role") or "")),
             surface=surface,
             recall_id=recall_id,
             **caller,
@@ -10539,7 +10619,7 @@ def log_open(node: dict[str, Any], *, surface: str, request: dict[str, Any] | No
             "open",
             key=str(node.get("stable_key") or ""),
             kind=kind,
-            origin=usage_events.item_origin(kind, str(metadata.get("source") or ""), str(metadata.get("session_title") or "")),
+            origin=usage_events.item_origin(kind, str(metadata.get("source") or ""), str(metadata.get("session_title") or ""), str(metadata.get("role") or "")),
             surface=surface,
             **usage_events.caller_from_request(request),
         )

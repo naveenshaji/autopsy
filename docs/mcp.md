@@ -104,6 +104,18 @@ The bridge exposes these MCP tools:
 - `autopsy_memory_delete_item`
 - `autopsy_memory_worker_info`
 
+Agent-facing details:
+
+- `autopsy_memory_feedback` rates one memory (`stable_key`, `rating`, `note`) or
+  several in one call (`items`). Ratings feed [usage analytics](usage.md) and
+  nudge recall ranking.
+- `autopsy_memory_create_note` replies with the new key, kind, title and any
+  warnings; pass `verbose: true` for the full stored item.
+- `autopsy_memory_remember` replies carry a `recall_id`.
+- A host can set `AUTOPSY_CLIENT`, `AUTOPSY_CLIENT_SESSION`,
+  `AUTOPSY_CLIENT_THREAD`, `AUTOPSY_CLIENT_ROLE` and `AUTOPSY_CLIENT_AREA` on the
+  MCP server it starts for an agent; usage events record them.
+
 ## When To Use Raw Falkor MCP
 
 Use raw Falkor tooling only for low-level graph implementation debugging:

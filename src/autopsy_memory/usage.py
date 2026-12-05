@@ -122,13 +122,16 @@ def estimate_tokens(chars: int) -> int:
 IMPORTED_KINDS = frozenset({"passage", "timeline_event", "timeline"})
 
 
-def item_origin(kind: str, source: str, session_title: str = "") -> str:
+def item_origin(kind: str, source: str, session_title: str = "", role: str = "") -> str:
     """Where a memory came from, in the words analytics groups by: ``note`` for anything
-    an agent or person wrote, else the conversation source it was imported from."""
+    an agent or person wrote, ``contextos-report`` for a worker's turn as its orchestrator
+    saw it, else the conversation source it was imported from."""
     source = str(source or "").strip()
     kind = str(kind or "").strip()
     if (kind and kind not in IMPORTED_KINDS) or source in {"graph_note", "note"}:
         return "note"
+    if role == "report":
+        return "contextos-report"
     if source == "claude-code":
         return "contextos-thread" if str(session_title or "").startswith("ContextOS · ") else "claude-code"
     return source or "unknown"
@@ -215,7 +218,8 @@ def recall_results(results: Iterable[dict[str, Any]]) -> tuple[list[dict[str, An
         entries.append({
             "key": str(result.get("stable_key") or ""),
             "kind": str(result.get("kind") or ""),
-            "origin": item_origin(str(result.get("kind") or ""), str(result.get("source") or ""), str(result.get("session_title") or "")),
+            "origin": item_origin(str(result.get("kind") or ""), str(result.get("source") or ""),
+                                  str(result.get("session_title") or ""), str(result.get("role") or "")),
             "project": str(result.get("project") or ""),
             "rank": rank,
             "score": result.get("score"),

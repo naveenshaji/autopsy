@@ -117,7 +117,9 @@ autopsy audit
 autopsy audit --scope repo --repo /path/to/repo --kind decision --limit 50
 autopsy audit --memory-type procedural --limit 50
 autopsy audit --format text --min-severity medium
-autopsy feedback <stable-key> --rating useful --note "used successfully in this task"
+autopsy feedback <stable-key> useful "used successfully in this task"
+autopsy feedback <key> useful "had the fix" <key> not-useful "off topic"
+autopsy usage --format text
 autopsy expire <stable-key> --reason "obsolete after replacement decision"
 autopsy pin <stable-key> --label "release" --reason "core release workflow memory"
 autopsy pin <stable-key> --label "policy" --description "Always-visible release policy." --limit 1000 --read-only --shared
@@ -272,3 +274,18 @@ autopsy memory consult --query "..."
 ```
 
 Standalone docs use the shorter top-level form.
+
+## Feedback and usage
+
+Rate memories with `autopsy feedback <key> useful|not-useful|neutral "reason"`;
+put several keys before a rating, or repeat key, rating and reason, to rate
+several in one call (one database save). The older `--rating` and `--note` (or
+`--reason`) flags still work and fill in what the words leave out. The reply is
+one line: `{"ok":true,"rated":[...],"missing":[...]}`.
+
+Note commands (`decision`, `observation`, `procedure`, `attempt`, ...) accept
+`--brief` to reply with just the new key, kind, title and any warnings.
+
+`autopsy usage` summarizes recalls, opens, ratings, notes written and their
+token cost. See [Usage and usefulness](usage.md).
+

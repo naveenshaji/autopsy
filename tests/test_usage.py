@@ -323,6 +323,49 @@ class EmbeddedGraphTests(UsageDirTestCase):
         self.assertTrue(all(event["session"] == "claude-session:me" and event["origin"] == "note" for event in events))
         self.assertEqual(events[2]["reason"], "stale")
 
+    def test_recall_drops_a_report_when_the_workers_own_exchange_is_there(self):
+        graph = self.client.select_graph("reports")
+        cli.ensure_runtime_indexes(graph)
+        body = "Released zebracorn 0.2: the zebracorn importer keeps reports apart."
+
+        def exchange(entity_id, key, title, started, ended, role, text):
+            cli.create_memory_node(graph, entity_id=entity_id, kind="timeline_event", stable_key=key, label=text.splitlines()[0][:100],
+                                   summary=text[:200], detail_content=text, confidence=0.86, source_kind="claude-code",
+                                   created_at=started, updated_at=ended, origin="unit", tags=[],
+                                   metadata={"source": "claude-code", "session_title": title, "role": role, "started": started, "ended": ended})
+            graph.query("MATCH (n:MemoryNode {stable_key: $key}) SET n.session_role = $role", params={"key": key, "role": role})
+
+        exchange(1, "claude-session:worker#1", "ContextOS · Zebracorn release", "2026-12-06T01:00:00Z", "2026-12-06T01:20:00Z",
+                 "exchange", f"User: release zebracorn\n\nClaude: {body}")
+        exchange(2, "claude-session:orchestrator#1", "ContextOS · Autopsy", "2026-12-06T01:21:00Z", "2026-12-06T01:21:00Z",
+                 "report", f"Report from worker “Zebracorn release” (finished a turn):\n{body}")
+        exchange(3, "claude-session:orchestrator#2", "ContextOS · Autopsy", "2026-12-07T09:00:00Z", "2026-12-07T09:00:00Z",
+                 "report", f"Report from worker “Zebracorn release” (finished a turn):\nA later zebracorn turn: {body}")
+        config = {"enabled": False, "reranker": {"enabled": False}}
+        payload = cli.build_remember_payload(graph, tool=Tool(), workspace=WORKSPACE, config=config, query="zebracorn importer reports", limit=6)
+        keys = [result["stable_key"] for result in payload["results"]]
+        self.assertIn("claude-session:worker#1", keys)
+        self.assertNotIn("claude-session:orchestrator#1", keys)  # the same turn, told twice
+        self.assertIn("claude-session:orchestrator#2", keys)      # a turn the worker's exchange does not cover
+        self.assertEqual(next(result for result in payload["results"] if result["stable_key"] == "claude-session:orchestrator#2")["role"], "report")
+        self.assertNotIn("role", next(result for result in payload["results"] if result["stable_key"] == "claude-session:worker#1"))
+
+
+class ReportRoleTests(unittest.TestCase):
+    def test_exchange_roles(self):
+        self.assertEqual(cli.claude_code_exchange_role({"kind": "summary"}), "recap")
+        self.assertEqual(cli.claude_code_exchange_role({"kind": "report"}), "report")
+        self.assertEqual(cli.claude_code_exchange_role({"kind": "exchange"}), "exchange")
+
+    def test_a_report_only_duplicates_the_same_workers_turn(self):
+        report = {"role": "report", "text_head": "Report from worker “Dock fix” (finished a turn):\nDone.", "started": "2026-12-06T10:00:00Z"}
+        same_turn = {"role": "exchange", "session_title": "ContextOS · Dock fix", "ended": "2026-12-06T09:58:00Z"}
+        other_worker = {"role": "exchange", "session_title": "ContextOS · Dock", "ended": "2026-12-06T09:58:00Z"}
+        earlier_turn = {"role": "exchange", "session_title": "ContextOS · Dock fix", "ended": "2026-12-06T08:00:00Z"}
+        self.assertTrue(cli.report_duplicates_worker_exchange(report, [report, same_turn]))
+        self.assertFalse(cli.report_duplicates_worker_exchange(report, [report, other_worker, earlier_turn]))
+        self.assertEqual(usage.item_origin("timeline_event", "claude-code", "ContextOS · Autopsy", "report"), "contextos-report")
+
 
 if __name__ == "__main__":
     unittest.main()

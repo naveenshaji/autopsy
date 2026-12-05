@@ -115,6 +115,9 @@ jobs:
           export PATH="$RUNNER_TEMP/autopsy-prefix/bin:$PATH"
           test "$(command -v autopsy)" = "$RUNNER_TEMP/autopsy-prefix/bin/autopsy"
           autopsy version --json
+          # the installer itself added the agent instruction blocks
+          grep -q "AUTOPSY_MEMORY_START v2" "$HOME/.claude/CLAUDE.md"
+          grep -q "AUTOPSY_MEMORY_START v2" "$HOME/.codex/AGENTS.md"
           autopsy install --smoke-test --skip-model-warmup > "$RUNNER_TEMP/install.json"
           python - "$RUNNER_TEMP/install.json" <<'PY'
           import json
