@@ -11,6 +11,14 @@ that, one *exchange* per human prompt:
 - the files read or changed and the tools used,
 - timestamps for the start and end of the exchange.
 
+What a host puts in front of the person's words (ContextOS's <canvas-thread>,
+<preferences>, <areas>…, an IDE's selection) is context, not conversation: it
+is kept apart and never becomes searchable text. Recall output a host showed the
+agent (<memory>, <memory-hint>) is dropped wherever it appears, so memory never
+feeds on its own answers. ContextOS's reports to its orchestrators
+(<thread-update>, <goal-update>) become "report" exchanges; its other machinery
+(digests, preference reviews, cut-off notices) is left out.
+
 Keys are stable across a live, growing transcript: the session is keyed by its
 session id and each exchange by its prompt's uuid, so re-reading the file
 updates the last exchange in place and appends new ones. Context-compaction
@@ -30,7 +38,7 @@ from typing import Any, Iterable
 
 SOURCE_LABELS = {"claude-code", "claude_code", "codex"}
 # Bump when the stored shape of an exchange changes: every exchange is rewritten once.
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 
 # Prompts that are machinery, not something a person typed.
 _MACHINE_PREFIXES = (
@@ -52,14 +60,50 @@ _SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 # Context blocks that hosts (IDEs, ContextOS) put in front of the user's words:
 # <canvas-thread>…</canvas-thread>, <workspace …>…</workspace>, <ide_selection>…
 _LEADING_BLOCK = re.compile(r"^\s*<([A-Za-z][\w-]*)(?:\s[^>]*)?>(.*?)</\1>\s*", re.S)
+# ContextOS before 6 Dec 2026 put its archived areas on an untagged line after <areas>.
+_LEGACY_CONTEXT_LINE = re.compile(r"^\s*Archived areas: [^\n]*?restore_area\) when work belongs there\.[ \t]*\n\s*")
 _FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead"}
 _ASSISTANT_LIMIT = 6000
 _PROMPT_LIMIT = 4000
+_CONTEXT_LIMIT = 1500
 _FILE_LIMIT = 40
+# Recall a host put in front of the agent (ContextOS: <memory>…</memory>, <memory-hint>…).
+_RECALL_BLOCK = re.compile(r"^[ \t]*<memory(?:\s[^>]*)?>[ \t]*\n.*?^[ \t]*</memory>[ \t]*(?:\n|\Z)", re.S | re.M)
+_RECALL_INLINE = re.compile(r"<memory-hint(?:\s[^>]*)?>.*?</memory-hint>|<memory(?:\s[^>]*)?>[^\n]*?</memory>", re.S)
+# ContextOS prompts that are machinery for its orchestrators, with nothing of their own
+# to remember: the "welcome back" digest, a preference review, a cut-off turn's notice.
+_HOST_MACHINE = re.compile(r'^\s*<(digest|preference-review)\b|^\s*<thread-update\b[^>]*\bstate="interrupted', re.S)
+# ContextOS's reports to an orchestrator: a worker's turn, a standing goal's news.
+_REPORT = re.compile(r'^\s*<(thread-update|goal-update)\b([^>]*)>\s*(.*?)\s*</\1>\s*$', re.S)
+_ATTR = re.compile(r'(\w+)="([^"]*)"')
 
 
 def _clean(text: str) -> str:
     return _SYSTEM_REMINDER.sub("", text or "").strip()
+
+
+def _drop_recall(text: str) -> str:
+    """Remove recall blocks. A host's <memory> block has its tags on lines of their own and
+    each recalled excerpt collapsed onto one line, so it ends at the first line that is only
+    </memory>, whatever clipped tags its excerpts quote. A hint, or a one-line block, is inline."""
+    text = _RECALL_BLOCK.sub("", text)
+    return _RECALL_INLINE.sub("", text)
+
+
+def _clean_prompt(text: str) -> str:
+    return _drop_recall(_clean(text)).strip()
+
+
+def _report(text: str) -> str:
+    """A ContextOS <thread-update>/<goal-update> as plain text headed by who it's from, or ""."""
+    match = _REPORT.match(text)
+    if not match:
+        return ""
+    attrs = dict(_ATTR.findall(match.group(2)))
+    who = "worker" if match.group(1) == "thread-update" else "goal"
+    head = f'Report from {who} “{attrs.get("title") or attrs.get("id") or "?"}”'
+    state = attrs.get("state") or attrs.get("why") or ""
+    return f"{head} ({state}):\n{match.group(3).strip()}" if state else f"{head}:\n{match.group(3).strip()}"
 
 
 # Wrappers hosts put around the person's own words (ContextOS orchestrators get
@@ -88,7 +132,7 @@ def _split_context(text: str) -> tuple[str, str]:
     context = []
     rest = _own_words(text)
     while True:
-        match = _LEADING_BLOCK.match(rest)
+        match = _LEADING_BLOCK.match(rest) or _LEGACY_CONTEXT_LINE.match(rest)
         if not match or match.end() >= len(rest):
             break
         context.append(match.group(0).strip())
@@ -101,7 +145,7 @@ def _split_context(text: str) -> tuple[str, str]:
 
 def _prompt_text(content: Any) -> str:
     if isinstance(content, str):
-        return _clean(content)
+        return _clean_prompt(content)
     if isinstance(content, list):
         parts = []
         for block in content:
@@ -111,7 +155,7 @@ def _prompt_text(content: Any) -> str:
                 parts.append(str(block.get("text") or ""))
             elif block.get("type") == "image":
                 parts.append("[image]")
-        return _clean("\n".join(parts))
+        return _clean_prompt("\n".join(parts))
     return ""
 
 
@@ -176,7 +220,7 @@ class _Exchange:
         if self.kind == "summary":
             text = "Summary of the conversation so far:\n\n" + prompt
         else:
-            lines = [f"User: {prompt}"]
+            lines = [prompt if self.kind == "report" else f"User: {prompt}"]
             for followup in self.followups:
                 lines.append(f"User (while {agent} worked): {_clip_middle(followup, 1500)}")
             if reply:
@@ -184,8 +228,7 @@ class _Exchange:
             text = "\n\n".join(lines)
         if self.files:
             text += "\n\nFiles: " + ", ".join(self.files)
-        if self.context:
-            text += "\n\nContext given with the prompt:\n" + _clip_middle(self.context, 1500)
+        # (the host's context stays out of the text: it is not what was said, and it repeats)
         tools = dict(sorted(self.tools.items(), key=lambda kv: (-kv[1], kv[0])))
         digest = hashlib.sha1(
             json.dumps([FORMAT_VERSION, text, tools, self.ended], sort_keys=True).encode("utf-8")
@@ -200,7 +243,7 @@ class _Exchange:
             "reply": reply,
             "text": text,
             "files": list(self.files),
-            "context": self.context,
+            "context": _clip_middle(self.context, _CONTEXT_LIMIT),
             "tools": tools,
             "cwd": self.cwd,
             "branch": self.branch,
@@ -263,18 +306,27 @@ def parse_transcript(lines: Iterable[str]) -> dict[str, Any]:
             if entry.get("isMeta") or _is_machine(text):
                 continue
             text, context = _split_context(text)
-            current = _Exchange(str(entry.get("uuid") or ""), timestamp, text, cwd=cwd, branch=branch)
+            if not text or _HOST_MACHINE.match(text):
+                current = None            # its replies answer the machinery: nothing to keep
+                continue
+            report = _report(text)
+            current = _Exchange(str(entry.get("uuid") or ""), timestamp, report or text,
+                                kind="report" if report else "exchange", cwd=cwd, branch=branch)
             current.context = context
             exchanges.append(current)
-            first_prompt = first_prompt or text
+            if not report:
+                first_prompt = first_prompt or text
             continue
         if kind == "attachment":
             attachment = entry.get("attachment") or {}
             if attachment.get("type") == "queued_command" and current:
-                text = _clean(str(attachment.get("prompt") or ""))
+                # typed mid-turn: a string, or content blocks like a prompt's, with the same context
+                text = _prompt_text(attachment.get("prompt"))
                 if not _is_machine(text):
-                    current.followups.append(text)
-                    current.touch(timestamp)
+                    text = _split_context(text)[0]
+                    if text and not _HOST_MACHINE.match(text):
+                        current.followups.append(_report(text) or text)
+                        current.touch(timestamp)
             continue
         if kind == "assistant" and current:
             current.touch(timestamp)
@@ -456,5 +508,8 @@ def exchange_label(session_title: str, exchange: dict[str, Any]) -> str:
         return f"Recap · {session_title}"[:140]
     lines = [line for line in (exchange.get("prompt") or "").strip().splitlines()
              if line.strip() and not _TAG_LINE.match(line)]
+    if exchange.get("kind") == "report" and len(lines) > 1:
+        # "Report from worker “Dock fix” (finished a turn):" + its first line
+        lines = [re.sub(r"\s*\([^)]*\)?:?\s*$", "", lines[0]) + ": " + lines[1]]
     head = re.sub(r"<[^>]+>", "", lines[0]).strip() if lines else ""
     return (head[:110] + "…") if len(head) > 110 else head or session_title[:140]
