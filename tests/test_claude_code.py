@@ -157,3 +157,96 @@ class CodexRolloutTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def contextos_prompt(words, memory=True):
+    """What ContextOS sends a thread: its context blocks, a recall block, then the message."""
+    recalled = ('<memory>\nRecalled automatically from the user\'s past conversations.\n'
+                '- today 02:25 · a ContextOS thread — "old" [claude-session:x#y]\n'
+                '  Context given with the prompt: <memory>\nolder recall, clipped\n</memory>\n</memory>\n\n') if memory else ""
+    return ('<canvas-thread>\nNot attached to any window or workspace (free-standing work).\n</canvas-thread>\n\n'
+            '<preferences>\nThe user\'s standing preferences:\n- Zen is the only browser.\n</preferences>\n\n'
+            + recalled + words)
+
+
+HOST_TRANSCRIPT = [
+    entry("custom-title", customTitle="ContextOS · Areas"),
+    entry("user", uuid="h1", timestamp="2026-12-06T01:00:00.000Z", cwd="/home/me/proj",
+          message={"role": "user", "content": contextos_prompt(
+              '<from-agent thread="o" title="Orchestrator">\nFix the dock bounce.\n</from-agent>')}),
+    entry("attachment", attachment={"type": "queued_command", "prompt": [
+        {"type": "text", "text": contextos_prompt("<person-said>\nalso make it smaller\n</person-said>")}]}),
+    entry("attachment", attachment={"type": "queued_command", "prompt": contextos_prompt(
+        '<thread-update id="c-2" title="Old work" state="interrupted: restart">\nIts turn was cut off.\n</thread-update>', memory=False)}),
+    entry("assistant", uuid="ha1", timestamp="2026-12-06T01:01:00.000Z", message={"role": "assistant", "content": [
+        {"type": "text", "text": "Bounce removed; the dock is 10% smaller."}]}),
+    entry("user", uuid="h2", timestamp="2026-12-06T01:10:00.000Z", message={"role": "user", "content":
+        '<areas>\n- a-1 "Dock"\n</areas>\n<archived-areas>Archived areas: a-2 "Old".</archived-areas>\n\n'
+        '<thread-update id="c-1" title="Dock fix" state="finished a turn">\nThe bounce came from a stale animation.\n'
+        'Files it changed this turn: /home/me/proj/Dock.qml\n</thread-update>'}),
+    entry("assistant", uuid="ha2", timestamp="2026-12-06T01:10:05.000Z", message={"role": "assistant", "content": [
+        {"type": "text", "text": "Noted."}]}),
+    entry("user", uuid="h3", timestamp="2026-12-06T01:20:00.000Z", message={"role": "user", "content":
+        '<digest id="d" items="1">\nThe person is back. Write the summary.\n</digest>'}),
+    entry("assistant", uuid="ha3", timestamp="2026-12-06T01:20:05.000Z", message={"role": "assistant", "content": [
+        {"type": "text", "text": "The dock fix is done."}]}),
+    entry("user", uuid="h4", timestamp="2026-12-06T01:30:00.000Z", message={"role": "user", "content":
+        '<goal-update id="g" title="Outreach" worker="c-9" why="escalation">\nRun 4 (daily) done.\nIt escalates: needs a login.\n</goal-update>'}),
+    entry("user", uuid="h5", timestamp="2026-12-06T01:40:00.000Z", message={"role": "user", "content":
+        '<thread-update id="c-1" title="Dock fix" state="interrupted: restart">\nIts turn was cut off.\n</thread-update>\n\n'
+        '<thread-update id="c-3" title="Other" state="interrupted: restart">\nIts turn was cut off.\n</thread-update>'}),
+    entry("assistant", uuid="ha5", timestamp="2026-12-06T01:40:05.000Z", message={"role": "assistant", "content": [
+        {"type": "text", "text": "Resuming the dock fix."}]}),
+]
+
+
+class HostContextTests(unittest.TestCase):
+    def setUp(self):
+        self.parsed = claude_code.parse_transcript(HOST_TRANSCRIPT)
+        self.by_uuid = {e["uuid"]: e for e in self.parsed["exchanges"]}
+
+    def test_machinery_is_left_out_with_its_replies(self):
+        self.assertEqual([(e["uuid"], e["kind"]) for e in self.parsed["exchanges"]],
+                         [("h1", "exchange"), ("h2", "report"), ("h4", "report")])
+        everything = "\n".join(e["text"] for e in self.parsed["exchanges"])
+        self.assertNotIn("The dock fix is done.", everything)        # the digest's answer
+        self.assertNotIn("Resuming the dock fix.", everything)       # answer to a cut-off notice
+        self.assertNotIn("cut off", everything)
+
+    def test_context_and_recall_never_become_text(self):
+        for exchange in self.parsed["exchanges"]:
+            for junk in ("canvas-thread", "standing preferences", "Recalled automatically", "older recall",
+                         "Context given with the prompt", "Archived areas", "<memory"):
+                self.assertNotIn(junk, exchange["text"])
+                self.assertNotIn(junk, " ".join(passage for passage in claude_code.split_passages(exchange["text"])))
+        first = self.by_uuid["h1"]
+        self.assertIn("<preferences>", first["context"])
+        self.assertNotIn("Recalled automatically", first["context"])
+        self.assertTrue(first["prompt"].startswith('<from-agent thread="o"'))
+        self.assertEqual(claude_code.exchange_label("ContextOS · Areas", first), "Fix the dock bounce.")
+
+    def test_followup_blocks_are_read_like_prompts(self):
+        text = self.by_uuid["h1"]["text"]
+        self.assertIn("User (while Claude worked): also make it smaller", text)   # the person's words, unwrapped
+        self.assertNotIn("[{'type'", text)
+        self.assertEqual(text.count("User (while Claude worked)"), 1)   # the cut-off notice is dropped
+        self.assertIn("Claude: Bounce removed; the dock is 10% smaller.", text)
+
+    def test_reports_keep_who_and_what(self):
+        report = self.by_uuid["h2"]
+        self.assertTrue(report["text"].startswith("Report from worker “Dock fix” (finished a turn):\nThe bounce came"))
+        self.assertIn("Claude: Noted.", report["text"])
+        self.assertNotIn("User:", report["text"])
+        self.assertEqual(claude_code.exchange_label("ContextOS · Areas", report),
+                         "Report from worker “Dock fix”: The bounce came from a stale animation.")
+        goal = self.by_uuid["h4"]
+        self.assertTrue(goal["text"].startswith("Report from goal “Outreach” (escalation):\nRun 4 (daily) done."))
+
+    def test_title_comes_from_a_real_prompt(self):
+        self.assertEqual(self.parsed["first_prompt"].splitlines()[0], '<from-agent thread="o" title="Orchestrator">')
+
+    def test_drop_recall_handles_nesting_and_unclosed_blocks(self):
+        self.assertEqual(claude_code._drop_recall("a <memory>x <memory>y</memory> z</memory> b"), "a  b")
+        self.assertEqual(claude_code._drop_recall("a <memory-hint>h</memory-hint>b"), "a b")
+        self.assertEqual(claude_code._drop_recall("keep <memoryless> and <memory>cut"), "keep <memoryless> and ")
+        self.assertEqual(claude_code._drop_recall("a `<memory>` block"), "a `")
