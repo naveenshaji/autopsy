@@ -163,7 +163,7 @@ def contextos_prompt(words, memory=True):
     """What ContextOS sends a thread: its context blocks, a recall block, then the message."""
     recalled = ('<memory>\nRecalled automatically from the user\'s past conversations.\n'
                 '- today 02:25 · a ContextOS thread — "old" [claude-session:x#y]\n'
-                '  Context given with the prompt: <memory>\nolder recall, clipped\n</memory>\n</memory>\n\n') if memory else ""
+                '  Context given with the prompt: <memory> Recalled automatically… older recall, clipped\n</memory>\n\n') if memory else ""
     return ('<canvas-thread>\nNot attached to any window or workspace (free-standing work).\n</canvas-thread>\n\n'
             '<preferences>\nThe user\'s standing preferences:\n- Zen is the only browser.\n</preferences>\n\n'
             + recalled + words)
@@ -242,11 +242,25 @@ class HostContextTests(unittest.TestCase):
         goal = self.by_uuid["h4"]
         self.assertTrue(goal["text"].startswith("Report from goal “Outreach” (escalation):\nRun 4 (daily) done."))
 
+    def test_legacy_archived_areas_line_is_context(self):
+        legacy = ('<areas>\n- a-1 "Dock"\n</areas>\nArchived areas: a-2 "Old". Never route to them or make a new area in '
+                  'their place: offer to restore one (restore_area) when work belongs there.\n\n<goals>\ng\n</goals>\n\n'
+                  '<person-message id="p1">\nmove the dock work to Old\n</person-message>')
+        words, context = claude_code._split_context(legacy)
+        self.assertEqual(words, "move the dock work to Old")
+        self.assertIn("Archived areas", context)
+
     def test_title_comes_from_a_real_prompt(self):
         self.assertEqual(self.parsed["first_prompt"].splitlines()[0], '<from-agent thread="o" title="Orchestrator">')
 
-    def test_drop_recall_handles_nesting_and_unclosed_blocks(self):
-        self.assertEqual(claude_code._drop_recall("a <memory>x <memory>y</memory> z</memory> b"), "a  b")
+    def test_drop_recall_ends_at_the_blocks_own_closing_line(self):
+        # recalled excerpts quote older blocks, clipped: an opening tag with no closing one
+        block = ("<canvas-thread>\nx\n</canvas-thread>\n\n<memory>\nRecalled automatically.\n"
+                 "- today · \"old\" [k]\n  User: [{'text': '<memory>\\nRecalled automatically… clipped\n"
+                 "  Context given with the prompt: <memory> - a <memory>y</memory> z\n</memory>\n\n"
+                 "<from-agent thread=\"o\" title=\"O\">\nThe brief.\n</from-agent>")
+        self.assertEqual(claude_code._drop_recall(block),
+                         "<canvas-thread>\nx\n</canvas-thread>\n\n\n<from-agent thread=\"o\" title=\"O\">\nThe brief.\n</from-agent>")
         self.assertEqual(claude_code._drop_recall("a <memory-hint>h</memory-hint>b"), "a b")
-        self.assertEqual(claude_code._drop_recall("keep <memoryless> and <memory>cut"), "keep <memoryless> and ")
-        self.assertEqual(claude_code._drop_recall("a `<memory>` block"), "a `")
+        self.assertEqual(claude_code._drop_recall("keep <memoryless> and a `<memory>` block"), "keep <memoryless> and a `<memory>` block")
+        self.assertEqual(claude_code._drop_recall("a <memory>one line</memory> b"), "a  b")

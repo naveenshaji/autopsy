@@ -60,13 +60,16 @@ _SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 # Context blocks that hosts (IDEs, ContextOS) put in front of the user's words:
 # <canvas-thread>…</canvas-thread>, <workspace …>…</workspace>, <ide_selection>…
 _LEADING_BLOCK = re.compile(r"^\s*<([A-Za-z][\w-]*)(?:\s[^>]*)?>(.*?)</\1>\s*", re.S)
+# ContextOS before 6 Dec 2026 put its archived areas on an untagged line after <areas>.
+_LEGACY_CONTEXT_LINE = re.compile(r"^\s*Archived areas: [^\n]*?restore_area\) when work belongs there\.[ \t]*\n\s*")
 _FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead"}
 _ASSISTANT_LIMIT = 6000
 _PROMPT_LIMIT = 4000
 _CONTEXT_LIMIT = 1500
 _FILE_LIMIT = 40
 # Recall a host put in front of the agent (ContextOS: <memory>…</memory>, <memory-hint>…).
-_RECALL_TAGS = ("memory", "memory-hint")
+_RECALL_BLOCK = re.compile(r"^[ \t]*<memory(?:\s[^>]*)?>[ \t]*\n.*?^[ \t]*</memory>[ \t]*(?:\n|\Z)", re.S | re.M)
+_RECALL_INLINE = re.compile(r"<memory-hint(?:\s[^>]*)?>.*?</memory-hint>|<memory(?:\s[^>]*)?>[^\n]*?</memory>", re.S)
 # ContextOS prompts that are machinery for its orchestrators, with nothing of their own
 # to remember: the "welcome back" digest, a preference review, a cut-off turn's notice.
 _HOST_MACHINE = re.compile(r'^\s*<(digest|preference-review)\b|^\s*<thread-update\b[^>]*\bstate="interrupted', re.S)
@@ -80,23 +83,11 @@ def _clean(text: str) -> str:
 
 
 def _drop_recall(text: str) -> str:
-    """Remove every <memory>/<memory-hint> block, nested ones included (a recalled moment
-    can quote an older block), and an unclosed one through to the end."""
-    for tag in _RECALL_TAGS:
-        opening = re.compile(rf"<{tag}(?=[\s>])[^>]*>")
-        token = re.compile(rf"<{tag}(?=[\s>])[^>]*>|</{tag}>")
-        while True:
-            start = opening.search(text)
-            if not start:
-                break
-            depth, end = 0, len(text)
-            for match in token.finditer(text, start.start()):
-                depth += -1 if match.group(0).startswith("</") else 1
-                if depth == 0:
-                    end = match.end()
-                    break
-            text = text[:start.start()] + text[end:]
-    return text
+    """Remove recall blocks. A host's <memory> block has its tags on lines of their own and
+    each recalled excerpt collapsed onto one line, so it ends at the first line that is only
+    </memory>, whatever clipped tags its excerpts quote. A hint, or a one-line block, is inline."""
+    text = _RECALL_BLOCK.sub("", text)
+    return _RECALL_INLINE.sub("", text)
 
 
 def _clean_prompt(text: str) -> str:
@@ -141,7 +132,7 @@ def _split_context(text: str) -> tuple[str, str]:
     context = []
     rest = _own_words(text)
     while True:
-        match = _LEADING_BLOCK.match(rest)
+        match = _LEADING_BLOCK.match(rest) or _LEGACY_CONTEXT_LINE.match(rest)
         if not match or match.end() >= len(rest):
             break
         context.append(match.group(0).strip())
