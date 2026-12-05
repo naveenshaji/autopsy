@@ -1238,7 +1238,11 @@ def attach_auto_backup_after_worker_write(
 def handle_memory_consult(payload: dict) -> dict:
     request = payload.get('request') or {}
     tool, module, workspace, embeddings_config, embeddings_status, falkor = require_falkor_context(payload)
+    started = time.perf_counter()
     response = consult_via_falkor(tool, workspace, embeddings_config, embeddings_status, falkor, request)
+    log_search = getattr(module, 'log_search', None)
+    if callable(log_search):
+        log_search(response, tool_name='consult', query=str(request.get('query') or ''), surface=str(request.get('surface') or 'worker'), request=request, took_s=time.perf_counter() - started)
     refresh_activity_snapshot_for_worker(module, falkor, tool, workspace)
     return response
 
@@ -1411,7 +1415,8 @@ def handle_memory_remember(payload: dict) -> dict:
     tool, module, workspace, embeddings_config, _embeddings_status, falkor = require_falkor_context(payload, include_embeddings_status=False)
 
     def remember(graph):
-        return module.build_remember_payload(
+        started = time.perf_counter()
+        response = module.build_remember_payload(
             graph,
             tool=tool,
             workspace=workspace,
@@ -1422,6 +1427,10 @@ def handle_memory_remember(payload: dict) -> dict:
             exclude_session=str(request.get('exclude_session') or ''),
             min_similarity=request.get('min_similarity'),
         )
+        log_recall = getattr(module, 'log_recall', None)
+        if callable(log_recall):
+            log_recall(response, surface=str(request.get('surface') or 'worker'), request=request, took_s=time.perf_counter() - started)
+        return response
 
     return run_falkor_operation(falkor, remember)
 
@@ -1459,32 +1468,19 @@ def handle_memory_import_session(payload: dict) -> dict:
 def handle_memory_feedback(payload: dict) -> dict:
     request = payload.get('request') or {}
     tool, module, workspace, _embeddings_config, _embeddings_status, falkor = require_falkor_context(payload, include_embeddings_status=False)
+    items = module.feedback_items_from_request(request)
 
     def record_feedback(graph):
-        stable_key = str(request.get('stable_key') or '')
-        if not module.lookup_node_by_stable_key(graph, stable_key):
-            return module.blocked_missing_memory_item_payload_for_graph(graph, stable_key=stable_key, operation='feedback')
-        rating = str(request.get('rating') or 'neutral').strip().lower()
-        if rating not in {'useful', 'not-useful', 'neutral'}:
-            raise ValueError('rating must be useful, not-useful, or neutral')
-        usage = module.record_memory_feedback(
+        if len(items) == 1 and not module.lookup_node_by_stable_key(graph, items[0]['stable_key']):
+            return module.blocked_missing_memory_item_payload_for_graph(graph, stable_key=items[0]['stable_key'], operation='feedback')
+        return module.record_feedback_items(
             graph,
-            stable_key,
-            rating=rating,
-            note=str(request.get('note') or ''),
-            source=str(request.get('source') or 'mcp'),
+            items,
+            source=str(request.get('source') or request.get('surface') or 'mcp'),
+            surface=str(request.get('surface') or 'worker'),
+            request=request,
+            recall_id=str(request.get('recall_id') or ''),
         )
-        return {
-            'workspace': tool.workspace_payload(workspace),
-            'stable_key': stable_key,
-            'feedback': usage,
-            'workflow': {
-                'status': 'ok',
-                'complete': True,
-                'next_step': 'done',
-                'message': 'Memory feedback recorded.',
-            },
-        }
 
     return run_falkor_operation(falkor, record_feedback)
 
@@ -1560,7 +1556,8 @@ def handle_memory_pin(payload: dict) -> dict:
 def handle_memory_graph_search(payload: dict) -> dict:
     request = payload.get('request') or {}
     tool, _module, workspace, embeddings_config, _embeddings_status, falkor = require_falkor_context(payload)
-    return run_falkor_operation(
+    started = time.perf_counter()
+    response = run_falkor_operation(
         falkor,
         lambda graph: falkor['module'].build_graph_search_payload(
             graph,
@@ -1581,6 +1578,10 @@ def handle_memory_graph_search(payload: dict) -> dict:
             min_fact_rating=request.get('min_fact_rating'),
         ),
     )
+    log_search = getattr(falkor['module'], 'log_search', None)
+    if callable(log_search):
+        log_search(response, tool_name='search', query=str(request.get('query') or ''), surface=str(request.get('surface') or 'worker'), request=request, took_s=time.perf_counter() - started)
+    return response
 
 
 def handle_memory_graph_item(payload: dict) -> dict:
@@ -1589,8 +1590,12 @@ def handle_memory_graph_item(payload: dict) -> dict:
 
     def item_detail(graph):
         stable_key = str(request.get('stable_key') or '')
-        if not module.lookup_node_by_stable_key(graph, stable_key):
+        node = module.lookup_node_by_stable_key(graph, stable_key)
+        if not node:
             return module.blocked_missing_memory_item_payload_for_graph(graph, stable_key=stable_key, operation='item')
+        log_open = getattr(module, 'log_open', None)
+        if callable(log_open):
+            log_open(node, surface=str(request.get('surface') or 'worker'), request=request)
         return module.build_graph_item_detail_payload(
             graph,
             tool=tool,
@@ -1659,6 +1664,17 @@ def handle_memory_graph_note_create(payload: dict) -> dict:
                 response = module.build_graph_item_detail_payload(graph, tool=tool, workspace=workspace, stable_key=stable_key)
                 response['created_relations'] = relations
         response['write_quality'] = write_quality
+        log_write = getattr(module, 'log_write', None)
+        if callable(log_write) and stable_key:
+            log_write(
+                stable_key,
+                kind=kind,
+                content=content,
+                relations=len(relation_specs),
+                repository_root_path=repository_root_path,
+                surface=str(request.get('surface') or 'worker'),
+                request=request,
+            )
         module.refresh_activity_snapshot(graph, tool=tool, workspace=workspace)
         attach_auto_backup_after_worker_write(module, response, graph, workspace, reason='worker_create_note', operation='create', stable_key=stable_key)
         return response

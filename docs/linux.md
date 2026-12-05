@@ -29,8 +29,11 @@ autopsy install
 
 The first command downloads the latest tagged release, builds it into its own
 virtual environment and puts the `autopsy`, `autopsy-memory-worker` and
-`autopsy-memory-mcp` commands in `~/.local/bin`. If `~/.local/bin` is not on your
-`PATH`, the installer prints the line to add.
+`autopsy-memory-mcp` commands in `~/.local/bin`. It also adds Autopsy's short
+block to the global agent instructions (`~/.claude/CLAUDE.md`,
+`~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`);
+set `AUTOPSY_INSTALL_INSTRUCTIONS=0` to skip that. If `~/.local/bin` is not on
+your `PATH`, the installer prints the line to add.
 
 `autopsy install` then installs the agent instructions (Claude Code, Codex,
 Gemini CLI, OpenCode), runs `autopsy doctor` and starts a background warmup that

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -13,8 +15,10 @@ from typing import Any
 from .metadata import render_agent_instructions
 
 
-MANAGED_START = "<!-- AUTOPSY_MEMORY_START v1 -->"
+MANAGED_START = "<!-- AUTOPSY_MEMORY_START v2 -->"
 MANAGED_END = "<!-- AUTOPSY_MEMORY_END -->"
+# Any version of the start marker, so an upgrade replaces an older block instead of adding one.
+MANAGED_START_RE = re.compile(r"<!-- AUTOPSY_MEMORY_START v\d+ -->")
 LEGACY_HEADING = "## Autopsy Memory Usage"
 SUPPORTED_AGENTS = ("codex", "claude", "gemini", "opencode", "cursor", "copilot", "windsurf")
 
@@ -39,6 +43,9 @@ class InstructionTargetSpec:
     repo_path: tuple[str, ...] | None
     global_description: str
     repo_description: str
+    # An environment variable that moves the agent's global config folder, and the file in it.
+    global_dir_env: str | None = None
+    global_dir_file: str | None = None
 
 
 INSTRUCTION_TARGET_SPECS = (
@@ -48,6 +55,8 @@ INSTRUCTION_TARGET_SPECS = (
         repo_path=("AGENTS.md",),
         global_description="Codex global instructions",
         repo_description="repo Codex/agent instructions",
+        global_dir_env="CODEX_HOME",
+        global_dir_file="AGENTS.md",
     ),
     InstructionTargetSpec(
         agent="claude",
@@ -55,6 +64,8 @@ INSTRUCTION_TARGET_SPECS = (
         repo_path=("CLAUDE.md",),
         global_description="Claude Code global memory",
         repo_description="repo Claude Code memory",
+        global_dir_env="CLAUDE_CONFIG_DIR",
+        global_dir_file="CLAUDE.md",
     ),
     InstructionTargetSpec(
         agent="gemini",
@@ -113,7 +124,7 @@ def strip_unmanaged_autopsy_sections(text: str) -> tuple[str, bool]:
         index += 1
         while index < len(lines):
             stripped = lines[index].strip()
-            if stripped == MANAGED_START:
+            if MANAGED_START_RE.fullmatch(stripped):
                 break
             if stripped.startswith("#"):
                 break
@@ -123,17 +134,25 @@ def strip_unmanaged_autopsy_sections(text: str) -> tuple[str, bool]:
     return "".join(output), removed
 
 
+def managed_block_span(text: str) -> tuple[int, int] | None:
+    """Start and end of the managed block (any version), or None."""
+    match = MANAGED_START_RE.search(text)
+    if not match:
+        return None
+    end = text.find(MANAGED_END, match.start())
+    if end < 0:
+        return None
+    return match.start(), end + len(MANAGED_END)
+
+
 def patch_managed_block(existing: str, block: str) -> tuple[str, str]:
-    start = existing.find(MANAGED_START)
-    end = existing.find(MANAGED_END)
-    if start >= 0 and end >= start:
-        end += len(MANAGED_END)
+    span = managed_block_span(existing)
+    if span:
+        start, end = span
         prefix, removed_prefix = strip_unmanaged_autopsy_sections(existing[:start])
         suffix, removed_suffix = strip_unmanaged_autopsy_sections(existing[end:])
         existing = prefix + existing[start:end] + suffix
-        start = existing.find(MANAGED_START)
-        end = existing.find(MANAGED_END)
-        end += len(MANAGED_END)
+        start, end = managed_block_span(existing) or (start, end)
         replacement = block.rstrip()
         new_text = existing[:start] + replacement + existing[end:]
         if not new_text.endswith("\n"):
@@ -169,6 +188,15 @@ def resolve_repo_path(value: str | None) -> Path | None:
     return Path(raw).expanduser().resolve()
 
 
+def global_target_path(spec: InstructionTargetSpec, home: Path) -> Path:
+    """The agent's global instruction file, following CLAUDE_CONFIG_DIR or CODEX_HOME when set."""
+    if spec.global_dir_env and spec.global_dir_file:
+        moved = str(os.environ.get(spec.global_dir_env) or "").strip()
+        if moved:
+            return Path(moved).expanduser() / spec.global_dir_file
+    return path_from_parts(home, spec.global_path or ())
+
+
 def instruction_targets(
     *,
     home: Path,
@@ -185,7 +213,7 @@ def instruction_targets(
             targets.append(InstructionTarget(
                 agent=spec.agent,
                 scope="global",
-                path=path_from_parts(home, spec.global_path),
+                path=global_target_path(spec, home),
                 description=spec.global_description,
             ))
         if repo_path and spec.repo_path:
@@ -200,17 +228,22 @@ def instruction_targets(
 
 
 def target_status(target: InstructionTarget) -> dict[str, Any]:
+    current = False
     if not target.path.exists():
         state = "missing"
     else:
         text = target.path.read_text(encoding="utf-8", errors="ignore")
-        state = "managed" if MANAGED_START in text and MANAGED_END in text else "unmanaged"
+        span = managed_block_span(text)
+        state = "managed" if span else "unmanaged"
+        if span:
+            current = text[span[0]:span[1]].strip() == managed_instruction_block(target.agent).strip()
     return {
         "agent": target.agent,
         "scope": target.scope,
         "path": str(target.path),
         "description": target.description,
         "state": state,
+        "current": current,
     }
 
 

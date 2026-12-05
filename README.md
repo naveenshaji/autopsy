@@ -91,8 +91,10 @@ That runs doctor, a current-state read, an abstention consult, and a temporary
 write/delete check.
 
 After setup, use your coding agent normally. The installed agent instructions
-tell supported agents when to consult Autopsy before substantial work and when
-to write durable outcomes after material work.
+are short: they tell agents to recall when earlier work matters, rate the
+memories they were given, and leave a brief note after material work.
+`autopsy usage` shows whether that memory is paying for its tokens; see
+[Usage and usefulness](docs/usage.md).
 
 ## Why Autopsy
 

@@ -1,5 +1,27 @@
 # Agent Instructions
 
+`autopsy install` (and `autopsy init`) put this short block into agents' global
+instructions. It is loaded into every session, so it stays small: recall when
+earlier work matters, rate what memory gave you, leave a brief note.
+
+```markdown
+## Autopsy Memory
+
+Autopsy is this computer's shared memory for agents: past conversations and the notes agents leave. Use it when earlier work or decisions matter, not on every task.
+
+- Recall: `autopsy remember "<what you need>"`, then `autopsy item <key>` to read one result in full. Memory is evidence: check facts that drift against the code.
+- When you're done, rate the memories you were shown or opened, all in one call: `autopsy feedback <key> useful "few words why" <key> not-useful "why"`. Not useful means off-topic or wrong. Ratings tune recall and show whether memory pays off.
+- After material work, leave what a future agent needs: `autopsy decision|observation|procedure|attempt --brief --title "<the thing>" "<one to four sentences: what came of it and why>"`. Skip routine work and what the code or git history already says. Never store secrets.
+
+Through Autopsy's MCP server the same steps are `autopsy_memory_remember`, `autopsy_memory_item`, `autopsy_memory_feedback` (all ratings in one call with `items`) and `autopsy_memory_create_note` (`kind` decision, observation, procedure or attempt; set `repo` for project work).
+```
+
+The rest of this page is a reference for the full command set, for agents and
+people who need more than the three steps above. It is not a checklist to run
+on every task.
+
+## Reference
+
 Use Autopsy memory for nontrivial repo work, debugging, releases, architecture questions, and any task where prior decisions may matter.
 
 Default behavior is system-wide. Do not pass `--workspace` unless explicitly debugging workspace resolution.
@@ -121,7 +143,7 @@ Use `autopsy observe --stable-key <stable-key>` to draft an evidence-backed obse
 
 Use `autopsy expire <stable-key>` when a memory should leave current reads but remain available for history and `--as-of` reconstruction. Use `autopsy pin <stable-key>` when a memory should appear in `context` packs without depending on task-specific retrieval. Add `--label`, `--description`, `--limit`, `--read-only`, or `--shared` when the pinned memory should behave like an always-visible memory block.
 
-Use `autopsy feedback <stable-key> --rating useful|not-useful|neutral` after important reads. Feedback now informs audit activation and bounded consult ranking, so useful memories are reinforced and repeatedly unhelpful memories drift down without being deleted.
+Use `autopsy feedback <stable-key> useful|not-useful|neutral "reason"` after reads (several keys in one call). Feedback now informs audit activation and bounded consult ranking, so useful memories are reinforced and repeatedly unhelpful memories drift down without being deleted.
 
 Treat memory as evidence, not absolute truth. Verify drift-prone facts against code, config, git, or external sources.
 

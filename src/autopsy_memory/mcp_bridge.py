@@ -883,6 +883,32 @@ def request_payload(arguments: dict[str, Any], request: dict[str, Any]) -> dict[
     return payload
 
 
+# Who is calling, for usage analytics (see autopsy_memory.usage): hosts such as
+# ContextOS set AUTOPSY_CLIENT_* on the MCP server they start for each agent.
+CALLER_ENVIRONMENT = (
+    ("client", "AUTOPSY_CLIENT"),
+    ("session", "AUTOPSY_CLIENT_SESSION"),
+    ("thread", "AUTOPSY_CLIENT_THREAD"),
+    ("role", "AUTOPSY_CLIENT_ROLE"),
+    ("area", "AUTOPSY_CLIENT_AREA"),
+)
+
+
+def caller_request_fields() -> dict[str, str]:
+    fields = {field: str(os.environ.get(name) or "").strip() for field, name in CALLER_ENVIRONMENT}
+    if not fields["session"] and os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        fields["session"] = f"claude-session:{os.environ['CLAUDE_CODE_SESSION_ID'].strip()}"
+    if not fields["thread"]:
+        fields["thread"] = str(os.environ.get("CONTEXTOS_THREAD") or "").strip()
+    fields["surface"] = "mcp"
+    return {key: value for key, value in fields.items() if value}
+
+
+def with_caller(request: dict[str, Any]) -> dict[str, Any]:
+    """``request`` plus the caller fields the worker logs usage events with."""
+    return {**caller_request_fields(), **request}
+
+
 
 def tool_status(arguments: dict[str, Any]) -> dict[str, Any]:
     request = {
@@ -985,7 +1011,7 @@ def tool_consult(arguments: dict[str, Any]) -> dict[str, Any]:
         request["thread_id"] = str(arguments["thread_id"])
     if arguments.get("as_of"):
         request["as_of"] = str(arguments["as_of"])
-    payload = worker_request("/memory/consult", request_payload(arguments, request))
+    payload = worker_request("/memory/consult", request_payload(arguments, with_caller(request)))
     return payload
 
 
@@ -993,7 +1019,7 @@ def tool_item(arguments: dict[str, Any]) -> dict[str, Any]:
     stable_key = str(arguments.get("stable_key") or "").strip()
     if not stable_key:
         raise BridgeError("stable_key is required")
-    return worker_request("/memory/graph/item", request_payload(arguments, {"stable_key": stable_key}))
+    return worker_request("/memory/graph/item", request_payload(arguments, with_caller({"stable_key": stable_key})))
 
 
 def tool_timeline(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1082,23 +1108,47 @@ def tool_import_session(arguments: dict[str, Any]) -> dict[str, Any]:
     return worker_request("/memory/import-session", request_payload(arguments, request))
 
 
+FEEDBACK_RATINGS = ("useful", "not-useful", "neutral")
+
+
 def tool_feedback(arguments: dict[str, Any]) -> dict[str, Any]:
-    stable_key = str(arguments.get("stable_key") or "").strip()
-    if not stable_key:
+    """Rate one memory (stable_key, rating, note) or several (items) in one call."""
+    raw_items = arguments.get("items")
+    shared_reason = str(arguments.get("reason") or arguments.get("note") or "").strip()
+    shared_rating = str(arguments.get("rating") or "").strip().lower()
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw_items, list) and raw_items:
+        entries = [entry for entry in raw_items if isinstance(entry, dict)]
+    if arguments.get("stable_key"):
+        entries.insert(0, {"stable_key": arguments.get("stable_key")})
+    items = []
+    for entry in entries:
+        stable_key = str(entry.get("stable_key") or entry.get("key") or "").strip()
+        if not stable_key:
+            continue
+        rating = str(entry.get("rating") or shared_rating).strip().lower()
+        if not rating:
+            raise BridgeError(f"rating is required for {stable_key}")
+        if rating not in FEEDBACK_RATINGS:
+            raise BridgeError("rating must be useful, not-useful, or neutral")
+        item = {"stable_key": stable_key, "rating": rating}
+        reason = str(entry.get("reason") or entry.get("note") or shared_reason).strip()
+        if reason:
+            item["reason"] = reason
+        items.append(item)
+    if not items:
         raise BridgeError("stable_key is required")
-    rating = str(arguments.get("rating") or "").strip().lower()
-    if not rating:
-        raise BridgeError("rating is required")
-    if rating not in {"useful", "not-useful", "neutral"}:
-        raise BridgeError("rating must be useful, not-useful, or neutral")
-    request = {
-        "stable_key": stable_key,
-        "rating": rating,
-        "source": str(arguments.get("source") or "mcp"),
-    }
-    if arguments.get("note"):
-        request["note"] = str(arguments["note"])
-    return worker_request("/memory/feedback", request_payload(arguments, request))
+    request: dict[str, Any] = {"source": str(arguments.get("source") or "mcp")}
+    if len(items) == 1:
+        request["stable_key"] = items[0]["stable_key"]
+        request["rating"] = items[0]["rating"]
+        if items[0].get("reason"):
+            request["note"] = items[0]["reason"]
+    else:
+        request["items"] = items
+    if arguments.get("recall_id"):
+        request["recall_id"] = str(arguments["recall_id"])
+    return worker_request("/memory/feedback", request_payload(arguments, with_caller(request)))
 
 
 def tool_snapshot(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1180,7 +1230,7 @@ def tool_graph_search(arguments: dict[str, Any]) -> dict[str, Any]:
         request["min_fact_rating"] = arguments.get("min_fact_rating")
     if arguments.get("as_of"):
         request["as_of"] = str(arguments["as_of"])
-    return worker_request("/memory/graph/search", request_payload(arguments, request))
+    return worker_request("/memory/graph/search", request_payload(arguments, with_caller(request)))
 
 
 def tool_create_note(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1230,8 +1280,34 @@ def tool_create_note(arguments: dict[str, Any]) -> dict[str, Any]:
         request["no_relations_ok"] = True
     if arguments.get("allow_unsafe_memory"):
         request["allow_unsafe_memory"] = True
-    payload = worker_request("/memory/graph/note", request_payload(arguments, request))
-    return payload
+    payload = worker_request("/memory/graph/note", request_payload(arguments, with_caller(request)))
+    return payload if arguments.get("verbose") else brief_write_payload(payload)
+
+
+def brief_write_payload(payload: Any) -> Any:
+    """The new memory's key and any problems; blocked, unverified or unexpected replies stay whole.
+    Mirrors autopsy_memory.cli.brief_write_payload (this bridge runs without the package)."""
+    if not isinstance(payload, dict) or payload.get("blocked") or not isinstance(payload.get("item"), dict):
+        return payload
+    ack = payload.get("write_ack")
+    if isinstance(ack, dict) and not ack.get("verified"):
+        return payload
+    item = payload["item"]
+    quality = payload.get("write_quality") if isinstance(payload.get("write_quality"), dict) else {}
+    warnings = [
+        str(warning.get("code"))
+        for warning in quality.get("warnings") or []
+        if isinstance(warning, dict) and warning.get("code") and warning.get("code") != "missing_semantic_relation"
+    ]
+    brief: dict[str, Any] = {
+        "ok": True,
+        "stable_key": item.get("stable_key") or item.get("stableKey"),
+        "kind": item.get("kind"),
+        "title": item.get("title") or item.get("label"),
+    }
+    if warnings:
+        brief["warnings"] = warnings
+    return brief
 
 
 def tool_update_item(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1480,9 +1556,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             },
             "required": ["query"],
         },
-        "handler": lambda arguments: worker_request("/memory/remember", request_payload(arguments, {
+        "handler": lambda arguments: worker_request("/memory/remember", request_payload(arguments, with_caller({
             key: arguments[key] for key in ("query", "limit", "project", "exclude_session", "min_similarity") if key in arguments
-        })),
+        }))),
     },
     "autopsy_memory_item": {
         "description": "Fetch one Autopsy memory item by stable key.",
@@ -1585,18 +1661,34 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "autopsy_memory_feedback": {
-        "description": "Record useful, not-useful, or neutral feedback for an existing Autopsy memory item.",
+        "description": (
+            "Rate memories you were given or opened: useful or not-useful (off-topic or wrong), with a few "
+            "words why. Rate several at once with items. Ratings tune recall and show whether memory pays off."
+        ),
         "handler": tool_feedback,
         "schema": {
             "type": "object",
             "properties": {
                 **optional_workspace_properties(),
-                "stable_key": {"type": "string"},
-                "rating": {"type": "string", "enum": ["useful", "not-useful", "neutral"]},
-                "note": {"type": "string", "description": "Optional short note explaining the feedback."},
+                "items": {
+                    "type": "array",
+                    "description": "Several ratings in one call.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "stable_key": {"type": "string"},
+                            "rating": {"type": "string", "enum": list(FEEDBACK_RATINGS)},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["stable_key", "rating"],
+                    },
+                },
+                "stable_key": {"type": "string", "description": "The memory's key, as shown in brackets."},
+                "rating": {"type": "string", "enum": list(FEEDBACK_RATINGS)},
+                "note": {"type": "string", "description": "A few words why."},
+                "recall_id": {"type": "string", "description": "The recall_id the memory came from, when known."},
                 "source": {"type": "string", "default": "mcp", "description": "Feedback source label."},
             },
-            "required": ["stable_key", "rating"],
         },
     },
     "autopsy_memory_snapshot": {
@@ -1694,7 +1786,10 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "autopsy_memory_create_note": {
-        "description": "Create a typed Autopsy graph memory item in the shared Falkor graph.",
+        "description": (
+            "Save a note for future agents: a title that names the thing and one to four sentences of what came "
+            "of the work and why. Replies with the new key (verbose: true for the full item)."
+        ),
         "handler": tool_create_note,
         "schema": {
             "type": "object",
@@ -1734,6 +1829,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "default": False,
                     "description": "Bypass the write-time safety guard for deliberate incident evidence; unsafe findings remain in write_quality.",
                 },
+                "verbose": {"type": "boolean", "default": False, "description": "Return the full stored item instead of its key."},
             },
             "required": ["title", "content"],
         },

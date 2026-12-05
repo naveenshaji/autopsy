@@ -9,6 +9,25 @@ from unittest import mock
 from autopsy_memory import init as init_module
 
 
+# Instruction targets follow CLAUDE_CONFIG_DIR and CODEX_HOME. Tests patch the home
+# folder, so drop those variables or a test run would write the real files.
+_ISOLATED_ENV = mock.patch.dict(os.environ, {"AUTOPSY_USAGE_LOG": "0"})
+_MOVED_CONFIG_DIRS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+_saved_config_dirs: dict[str, str] = {}
+
+
+def setUpModule():
+    _ISOLATED_ENV.start()
+    for name in _MOVED_CONFIG_DIRS:
+        if name in os.environ:
+            _saved_config_dirs[name] = os.environ.pop(name)
+
+
+def tearDownModule():
+    os.environ.update(_saved_config_dirs)
+    _ISOLATED_ENV.stop()
+
+
 class AutopsyInitTests(unittest.TestCase):
     def test_managed_block_is_added_and_then_updated(self):
         block = init_module.managed_instruction_block()

@@ -20,6 +20,25 @@ from autopsy_memory import mcp_bridge
 from autopsy_memory import worker
 
 
+# Instruction targets follow CLAUDE_CONFIG_DIR and CODEX_HOME. Tests patch the home
+# folder, so drop those variables or a test run would write the real files.
+_ISOLATED_ENV = mock.patch.dict(os.environ, {"AUTOPSY_USAGE_LOG": "0"})
+_MOVED_CONFIG_DIRS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+_saved_config_dirs: dict[str, str] = {}
+
+
+def setUpModule():
+    _ISOLATED_ENV.start()
+    for name in _MOVED_CONFIG_DIRS:
+        if name in os.environ:
+            _saved_config_dirs[name] = os.environ.pop(name)
+
+
+def tearDownModule():
+    os.environ.update(_saved_config_dirs)
+    _ISOLATED_ENV.stop()
+
+
 
 class AutopsyCLIContractTests(unittest.TestCase):
     def test_memory_prefix_is_compatibility_alias(self):
@@ -70,10 +89,14 @@ class AutopsyCLIContractTests(unittest.TestCase):
         with contextlib.redirect_stdout(stream):
             args.func(args)
         output = stream.getvalue()
-        self.assertIn("autopsy status --current-only", output)
-        self.assertIn("autopsy consult --current-only", output)
-        self.assertIn("autopsy benchmark --sample-size 5 --include-sync", output)
+        self.assertIn('autopsy remember "', output)
+        self.assertIn("autopsy item <key>", output)
+        self.assertIn("autopsy feedback <key> useful", output)
+        self.assertIn("autopsy_memory_feedback", output)
+        self.assertIn("autopsy decision|observation|procedure|attempt", output)
         self.assertNotIn("browser", output.lower())
+        # The block is loaded into every agent session: keep it short.
+        self.assertLess(len(output), 1400)
 
     def test_export_parser_accepts_release_options(self):
         parser = cli.build_parser()
@@ -4972,10 +4995,16 @@ class AutopsyCLIContractTests(unittest.TestCase):
         parser = cli.build_parser()
         args = parser.parse_args(["feedback", "graph-note:one", "--rating", "useful", "--note", "used in release fix", "--source", "unit-test"])
         self.assertEqual(args.command, "feedback")
-        self.assertEqual(args.stable_key, "graph-note:one")
+        self.assertEqual(args.items, ["graph-note:one"])
         self.assertEqual(args.rating, "useful")
         self.assertEqual(args.note, "used in release fix")
         self.assertEqual(args.source, "unit-test")
+        self.assertEqual(
+            cli.parse_feedback_tokens(args.items, rating=args.rating, reason=args.note),
+            [{"stable_key": "graph-note:one", "rating": "useful", "reason": "used in release fix"}],
+        )
+        reason_args = parser.parse_args(["feedback", "graph-note:one", "--reason", "had the fix", "--rating", "not-useful"])
+        self.assertEqual(reason_args.note, "had the fix")
 
     def test_current_write_thread_id_uses_only_explicit_thread_id(self):
         self.assertEqual(cli.current_write_thread_id("explicit-thread"), "explicit-thread")
@@ -6394,8 +6423,9 @@ class AutopsyCLIContractTests(unittest.TestCase):
         self.assertNotIn("accept_data_loss", repair_schema["properties"])
         self.assertNotIn("salvage_output", repair_schema["properties"])
         feedback_schema = mcp_bridge.TOOLS["autopsy_memory_feedback"]["schema"]
-        self.assertIn("stable_key", feedback_schema["required"])
-        self.assertIn("rating", feedback_schema["required"])
+        self.assertIn("stable_key", feedback_schema["properties"])
+        self.assertIn("items", feedback_schema["properties"])
+        self.assertEqual(feedback_schema["properties"]["items"]["items"]["required"], ["stable_key", "rating"])
         self.assertEqual(feedback_schema["properties"]["rating"]["enum"], ["useful", "not-useful", "neutral"])
         self.assertIn("note", feedback_schema["properties"])
         self.assertIn("source", feedback_schema["properties"])

@@ -11,6 +11,14 @@ Default local paths:
 
 Autopsy does not require hosted sync for local operation.
 
+## Usage Events
+
+Autopsy logs how memory is used (recalls, opens, ratings, notes written) to
+`Usage/events-YYYY-MM.jsonl` in the data folder, on this computer only. Recall
+events keep the first 160 characters of the query and the keys of what was
+served, not memory text. Set `AUTOPSY_USAGE_LOG=0` to turn it off. See
+[Usage and usefulness](usage.md).
+
 ## Model Downloads
 
 Autopsy includes the local ML runtime used for semantic retrieval and reranking. Sentence-transformer model weights may be downloaded by the model provider on first semantic or reranker use.
