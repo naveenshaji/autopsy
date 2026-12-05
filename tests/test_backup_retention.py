@@ -164,7 +164,10 @@ class RetentionTests(unittest.TestCase):
         paths = [write(self.support, SETTLED - timedelta(minutes=10 * index)) for index in range(60)]
         newest = paths[0]
         data = newest.read_bytes()
+        written = newest.stat().st_mtime
         newest.write_bytes(data.replace(b"xxx", b"yyy", 1))
+        # Keep the old mtime: a file changed after the test's fixed NOW would count as just written.
+        os.utime(newest, (written, written))
         report = self.prune()
         self.assertEqual(report["unrestorable"], 1)
         self.assertTrue({path.name for path in paths[:4]} <= self.names())

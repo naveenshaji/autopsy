@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from autopsy_memory import cli
+
 sys.dont_write_bytecode = True
 
 
@@ -1023,6 +1025,12 @@ class AutopsyMLWorkerFalkorStrictnessTests(unittest.TestCase):
                 calls.append("feedback")
                 return {}
 
+            def record_feedback_items(self, *_args, **_kwargs):
+                calls.append("feedback")
+                return {}
+
+            feedback_items_from_request = staticmethod(cli.feedback_items_from_request)
+
         module = Module()
         worker.require_falkor_context = lambda *_args, **_kwargs: (Tool(), module, {"root_path": "/tmp/autopsy-test"}, None, None, {"module": module, "graph_name": "autopsy_test"})
         worker.run_falkor_operation = lambda _falkor, operation: operation(object())
@@ -1359,47 +1367,62 @@ class AutopsyMLWorkerFalkorStrictnessTests(unittest.TestCase):
                 return workspace
 
         calls = []
+        original_lookup = cli.lookup_node_by_stable_key
+        original_record = cli.record_memory_feedback
 
-        class Module:
-            def lookup_node_by_stable_key(self, _graph, stable_key):
-                return {"stable_key": stable_key}
+        def record_memory_feedback(_graph, stable_key, *, rating, note, source):
+            calls.append({"stable_key": stable_key, "rating": rating, "note": note, "source": source})
+            return {"stable_key": stable_key, "feedback_score": 1.0 if rating == "useful" else -1.0}
 
-            def record_memory_feedback(self, _graph, stable_key, *, rating, note, source):
-                calls.append({"stable_key": stable_key, "rating": rating, "note": note, "source": source})
-                return {
-                    "stable_key": stable_key,
-                    "feedback_score": 1.0,
-                    "last_feedback_rating": rating,
-                    "last_feedback_note": note,
-                    "last_feedback_source": source,
-                }
-
-        module = Module()
-        worker.require_falkor_context = lambda *_args, **_kwargs: (Tool(), module, {"root_path": "/tmp/autopsy-test"}, None, None, {"module": module, "graph_name": "autopsy_test"})
+        cli.lookup_node_by_stable_key = lambda _graph, stable_key: {"stable_key": stable_key, "kind": "decision", "metadata": {}}
+        cli.record_memory_feedback = record_memory_feedback
+        worker.require_falkor_context = lambda *_args, **_kwargs: (Tool(), cli, {"root_path": "/tmp/autopsy-test"}, None, None, {"module": cli, "graph_name": "autopsy_test"})
         worker.run_falkor_operation = lambda _falkor, operation: operation(object())
-        try:
-            payload = worker.handle_memory_feedback(
-                {
-                    "request": {
-                        "stable_key": "graph-note:abc",
-                        "rating": "useful",
-                        "note": "used in relation recovery",
-                        "source": "unit-test",
+        with tempfile.TemporaryDirectory() as usage_dir, mock.patch.dict(os.environ, {"AUTOPSY_USAGE_DIR": usage_dir, "AUTOPSY_USAGE_LOG": "1"}):
+            try:
+                payload = worker.handle_memory_feedback(
+                    {
+                        "request": {
+                            "stable_key": "graph-note:abc",
+                            "rating": "useful",
+                            "note": "used in relation recovery",
+                            "source": "unit-test",
+                            "surface": "mcp",
+                            "session": "claude-session:s1",
+                            "client": "contextos",
+                        }
                     }
-                }
-            )
-        finally:
-            worker.run_falkor_operation = original
-            worker.require_falkor_context = original_context
+                )
+                batch = worker.handle_memory_feedback(
+                    {
+                        "request": {
+                            "items": [
+                                {"stable_key": "graph-note:abc", "rating": "useful", "note": "had the fix"},
+                                {"stable_key": "graph-note:def", "rating": "not-useful", "note": "off topic"},
+                            ],
+                        }
+                    }
+                )
+            finally:
+                worker.run_falkor_operation = original
+                worker.require_falkor_context = original_context
+                cli.lookup_node_by_stable_key = original_lookup
+                cli.record_memory_feedback = original_record
+            events = [json.loads(line) for path in Path(usage_dir).glob("events-*.jsonl") for line in path.read_text().splitlines()]
 
-        self.assertEqual(payload["stable_key"], "graph-note:abc")
-        self.assertEqual(payload["workspace"]["root_path"], "/tmp/autopsy-test")
-        self.assertEqual(payload["workflow"]["status"], "ok")
-        self.assertEqual(payload["workflow"]["next_step"], "done")
-        self.assertEqual(payload["feedback"]["last_feedback_rating"], "useful")
-        self.assertEqual(payload["feedback"]["last_feedback_note"], "used in relation recovery")
-        self.assertEqual(payload["feedback"]["last_feedback_source"], "unit-test")
-        self.assertEqual(calls, [{"stable_key": "graph-note:abc", "rating": "useful", "note": "used in relation recovery", "source": "unit-test"}])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["rated"], [{"stable_key": "graph-note:abc", "rating": "useful", "score": 1.0}])
+        self.assertEqual(payload["missing"], [])
+        self.assertEqual([row["rating"] for row in batch["rated"]], ["useful", "not-useful"])
+        self.assertEqual(calls[0], {"stable_key": "graph-note:abc", "rating": "useful", "note": "used in relation recovery", "source": "unit-test"})
+        self.assertEqual(calls[2], {"stable_key": "graph-note:def", "rating": "not-useful", "note": "off topic", "source": "mcp"})
+        self.assertEqual([event["event"] for event in events], ["feedback", "feedback", "feedback"])
+        self.assertEqual(events[0]["surface"], "mcp")
+        self.assertEqual(events[0]["session"], "claude-session:s1")
+        self.assertEqual(events[0]["client"], "contextos")
+        self.assertEqual(events[0]["origin"], "note")
+        self.assertEqual(events[0]["reason"], "used in relation recovery")
+        self.assertEqual(events[2]["surface"], "worker")
 
     def test_worker_snapshot_route_preserves_stable_key_and_limit(self):
         worker = load_worker_module()

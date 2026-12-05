@@ -55,6 +55,7 @@ class CommandHandlers:
     timeline: CommandHandler
     history: CommandHandler
     snapshot: CommandHandler
+    usage: CommandHandler
 
 
 def add_common_arguments(parser: argparse.ArgumentParser, *, falkordb_lite_path_default: Path) -> None:
@@ -100,6 +101,7 @@ def add_note_write_arguments(parser: argparse.ArgumentParser, *, include_kind: b
         action="store_true",
         help="Bypass the write-time safety guard for deliberate incident evidence; unsafe findings remain in write_quality.",
     )
+    parser.add_argument("--brief", action="store_true", help="Print only the new memory's key and any problems.")
     parser.add_argument("text", nargs="*")
 
 
@@ -461,12 +463,34 @@ def build_parser(
     pin_parser.add_argument("--clear", action="store_true", help="Unpin the memory from core context packs.")
     pin_parser.set_defaults(func=handlers.pin_item)
 
-    feedback_parser = subparsers.add_parser("feedback", parents=[common], help="Record useful/not-useful feedback for a memory item.")
-    feedback_parser.add_argument("stable_key")
-    feedback_parser.add_argument("--rating", choices=("useful", "not-useful", "neutral"), required=True)
-    feedback_parser.add_argument("--note", default="", help="Optional short note explaining the feedback.")
+    feedback_parser = subparsers.add_parser(
+        "feedback",
+        parents=[common],
+        help="Rate recalled memories: autopsy feedback <key> useful|not-useful \"why\" [<key> ... ].",
+    )
+    feedback_parser.add_argument(
+        "items",
+        nargs="+",
+        metavar="KEY [RATING] [REASON]",
+        help="One or more memory keys, then useful, not-useful or neutral, then a few words why. Repeat for more memories.",
+    )
+    feedback_parser.add_argument("--rating", default="", help="Rating for keys given without one: useful, not-useful or neutral.")
+    feedback_parser.add_argument("--note", "--reason", dest="note", default="", help="Reason for keys given without one.")
+    feedback_parser.add_argument("--recall-id", default="", help="The recall_id the memories came from, when known.")
     feedback_parser.add_argument("--source", default="cli", help="Feedback source label.")
     feedback_parser.set_defaults(func=handlers.feedback)
+
+    usage_parser = subparsers.add_parser(
+        "usage",
+        parents=[common],
+        help="Show how memory is used: recalls served, opened, rated, notes written, and their token cost.",
+    )
+    usage_parser.add_argument("--days", type=float, default=30.0, help="Window in days (0 for everything recorded).")
+    usage_parser.add_argument("--format", choices=("json", "text"), default="json", help="Output format.")
+    usage_parser.add_argument("--graph", action="store_true", help="Also count notes and stored ratings in the memory graph, including those from before usage was logged.")
+    usage_parser.add_argument("--record", metavar="EVENT", default="", help="Record one usage event instead (for hosts), e.g. inject.")
+    usage_parser.add_argument("--fields", default="{}", help="JSON object of fields for --record.")
+    usage_parser.set_defaults(func=handlers.usage)
 
     import_session_parser = subparsers.add_parser("import-session", parents=[common], help="Import an agent JSONL transcript as episodic timeline memory.")
     import_session_parser.add_argument("path", help="Path to a JSONL transcript file.")

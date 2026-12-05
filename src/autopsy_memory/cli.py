@@ -36,6 +36,7 @@ from . import claude_code as claude_code_sessions
 from . import onnx_models
 from . import context_state
 from . import id_repair
+from . import usage as usage_events
 from .doctor import import_check, installed_autopsy_command_check, python_version_check
 from .init import build_init_payload, cmd_init, instruction_targets, smoke_tests, target_status
 from .metadata import PACKAGE_NAME, cmd_instructions, cmd_version, package_version
@@ -4140,6 +4141,10 @@ def fetch_recent_episodes(graph, *, limit: int) -> list[dict[str, Any]]:
     return items
 
 
+STATUS_OPERATIONAL_KINDS = ("plan", "attempt", "summary", "open_question", "decision", "procedure")
+STATUS_DURABLE_KINDS = ("procedure", "observation", "decision", "preference")
+
+
 def build_status_payload(
     graph,
     *,
@@ -4156,13 +4161,22 @@ def build_status_payload(
     lifecycle_read_time = lifecycle_read_timestamp(normalized_as_of)
     filters = filters or {}
     aliases = list(filters.get("repository_aliases") or [])
-    match = "MATCH (node:SemanticItem)"
+    # Only the kinds status shows. Imported conversation passages and events far outnumber
+    # notes, so a recency window over every item can hold no note at all.
+    match = """
+        MATCH (node:SemanticItem)
+        WHERE node.kind IN $status_kinds
+        """
     if filters.get("scope") == "repo":
         match += """
         OPTIONAL MATCH (node)-[:ABOUT]->(repo:Repository)
         OPTIONAL MATCH (node)-[:CAPTURED_IN|PART_OF*1..2]->(source)-[:ABOUT]->(origin:Repository)
         WITH node, collect(DISTINCT repo.stable_key) + collect(DISTINCT origin.stable_key) AS repositories
         WHERE any(repository IN repositories WHERE repository IN $repository_aliases)
+        WITH node
+        """
+    else:
+        match += """
         WITH node
         """
     operational_semantic_result = graph.query(
@@ -4183,7 +4197,7 @@ def build_status_payload(
         ORDER BY coalesce(node.updated_at, node.created_at) DESC
         LIMIT $limit
         """,
-        params={"repository_aliases": aliases, "limit": max(limit * 4, section_limit * 6, 36), "as_of": normalized_as_of, "lifecycle_read_time": lifecycle_read_time},
+        params={"repository_aliases": aliases, "limit": max(limit * 4, section_limit * 6, 36), "as_of": normalized_as_of, "lifecycle_read_time": lifecycle_read_time, "status_kinds": list(STATUS_OPERATIONAL_KINDS)},
     )
     durable_semantic_result = graph.query(
         f"""
@@ -4202,7 +4216,7 @@ def build_status_payload(
         ORDER BY coalesce(node.updated_at, node.created_at) DESC
         LIMIT $limit
         """,
-        params={"repository_aliases": aliases, "limit": max(limit * 3, section_limit * 4, 24), "as_of": normalized_as_of, "lifecycle_read_time": lifecycle_read_time},
+        params={"repository_aliases": aliases, "limit": max(limit * 3, section_limit * 4, 24), "as_of": normalized_as_of, "lifecycle_read_time": lifecycle_read_time, "status_kinds": list(STATUS_DURABLE_KINDS)},
     )
 
     def row_to_semantic_item(row: list[Any]) -> dict[str, Any]:
@@ -6936,6 +6950,44 @@ def _cosine(left: list[float], right: list[float]) -> float:
     return dot / norm if norm else 0.0
 
 
+# Ratings nudge recall, never decide it: each net useful rating adds 0.05 (up to 0.1),
+# each net not-useful one takes 0.05 (down to -0.15). Scores run from about 0.6 to 3.
+REMEMBER_FEEDBACK_STEP = 0.05
+REMEMBER_FEEDBACK_MAX_BOOST = 0.1
+REMEMBER_FEEDBACK_MAX_PENALTY = 0.15
+
+
+def remember_feedback_adjustment(feedback_score: float) -> float:
+    adjustment = REMEMBER_FEEDBACK_STEP * float(feedback_score or 0.0)
+    return max(-REMEMBER_FEEDBACK_MAX_PENALTY, min(REMEMBER_FEEDBACK_MAX_BOOST, adjustment))
+
+
+def remember_feedback_scores(graph, stable_keys: list[str]) -> dict[str, float]:
+    """Net feedback (useful minus not-useful) of the moments a recall is about to rank."""
+    keys = [key for key in dict.fromkeys(stable_keys) if key]
+    if not keys:
+        return {}
+    try:
+        rows = result_rows(graph.query(
+            """
+            UNWIND $keys AS key
+            MATCH (node:MemoryNode {stable_key: key})
+            WHERE node.feedback_score IS NOT NULL
+            RETURN node.stable_key, node.feedback_score
+            """,
+            params={"keys": keys},
+        ))
+    except Exception:
+        return {}
+    scores: dict[str, float] = {}
+    for row in rows:
+        try:
+            scores[str(row[0] or "")] = float(row[1] or 0.0)
+        except (TypeError, ValueError):
+            continue
+    return scores
+
+
 def build_remember_payload(
     graph,
     *,
@@ -7054,10 +7106,12 @@ def build_remember_payload(
                 group["rerank"] = float(score)
             reranked = True
     timings["rerank_s"] = round(time.perf_counter() - clock, 3)
+    feedback_scores = remember_feedback_scores(graph, [group["stable_key"] for group in ranked])
     for group in ranked:
         group["score"] = group["similarity"] + 0.25 * float(group.get("rerank") or 0.0) + (
             0.02 * (len(group["hits"]) - 1)
         ) + (0.03 if any("words" in hit["reasons"] for hit in group["hits"]) else 0.0)
+        group["score"] += remember_feedback_adjustment(feedback_scores.get(group["stable_key"], 0.0))
     ranked.sort(key=lambda group: -group["score"])
     ranked = ranked[:limit]
 
@@ -7098,6 +7152,7 @@ def build_remember_payload(
 
 def cmd_remember(args: argparse.Namespace) -> None:
     tool, workspace, config, graph = open_workspace_graph(args)
+    started = time.perf_counter()
     payload = build_remember_payload(
         graph,
         tool=tool,
@@ -7109,6 +7164,7 @@ def cmd_remember(args: argparse.Namespace) -> None:
         exclude_session=str(getattr(args, "exclude_session", "") or ""),
         min_similarity=getattr(args, "min_similarity", None),
     )
+    log_recall(payload, surface="cli", request={"exclude_session": str(getattr(args, "exclude_session", "") or "")}, took_s=time.perf_counter() - started)
     print(json.dumps(payload, indent=2))
 
 
@@ -10300,6 +10356,220 @@ def record_memory_feedback(
         "last_feedback_source": str(row[7] or ""),
         "last_feedback_note": str(row[8] or ""),
     }
+
+
+FEEDBACK_KEY_TOKEN_RE = re.compile(r"[A-Za-z][\w.+-]*:\S+")
+
+
+def parse_feedback_tokens(tokens: list[str] | tuple[str, ...], *, rating: str = "", reason: str = "") -> list[dict[str, str]]:
+    """Read ``KEY [KEY...] RATING [reason words]``, repeated, into one entry per key.
+
+    ``--rating``/``--note`` fill in what the positional words leave out, so the older
+    ``feedback KEY --rating useful --note why`` form keeps working.
+    """
+    words = [str(token).strip() for token in tokens if str(token or "").strip()]
+    groups: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for index, token in enumerate(words):
+        rating_word = usage_events.normalize_rating(token)
+        if current is None:
+            current = {"keys": [token], "rating": "", "reason": []}
+            groups.append(current)
+        elif not current["rating"]:
+            if rating_word:
+                current["rating"] = rating_word
+            else:
+                current["keys"].append(token)
+        elif FEEDBACK_KEY_TOKEN_RE.fullmatch(token) and any(usage_events.normalize_rating(later) for later in words[index + 1:]):
+            current = {"keys": [token], "rating": "", "reason": []}
+            groups.append(current)
+        else:
+            current["reason"].append(token)
+    fallback_rating = usage_events.normalize_rating(rating) if rating else ""
+    if rating and not fallback_rating:
+        fail("expected a rating: useful, not-useful or neutral", 2)
+    items: list[dict[str, str]] = []
+    for group in groups:
+        group_rating = group["rating"] or fallback_rating
+        if not group_rating:
+            fail(f"no rating for {', '.join(group['keys'])}: add useful, not-useful or neutral after the key", 2)
+        group_reason = " ".join(group["reason"]).strip() or str(reason or "").strip()
+        for key in group["keys"]:
+            items.append({"stable_key": key, "rating": group_rating, "reason": group_reason})
+    return items
+
+
+def feedback_items_from_request(request: dict[str, Any]) -> list[dict[str, str]]:
+    """Feedback entries from a worker/MCP request: ``items`` or one ``stable_key``/``stable_keys``."""
+    shared_rating = str(request.get("rating") or "")
+    shared_reason = str(request.get("reason") or request.get("note") or "")
+    raw_items = request.get("items")
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw_items, list) and raw_items:
+        entries = [entry for entry in raw_items if isinstance(entry, dict)]
+    else:
+        keys = request.get("stable_keys")
+        if isinstance(keys, str):
+            keys = [part for part in re.split(r"[\s,]+", keys) if part]
+        keys = list(keys or [])
+        if request.get("stable_key"):
+            keys.insert(0, request["stable_key"])
+        entries = [{"stable_key": key} for key in keys]
+    items: list[dict[str, str]] = []
+    for entry in entries:
+        key = str(entry.get("stable_key") or entry.get("key") or "").strip()
+        if not key:
+            continue
+        raw_rating = str(entry.get("rating") or shared_rating)
+        rating = usage_events.normalize_rating(raw_rating)
+        if not rating:
+            raise ValueError(f"rating for {key} must be useful, not-useful or neutral")
+        reason = str(entry.get("reason") or entry.get("note") or shared_reason).strip()
+        items.append({"stable_key": key, "rating": rating, "reason": reason})
+    if not items:
+        raise ValueError("stable_key is required")
+    return items
+
+
+@coalesce_guard_saves
+def record_feedback_items(
+    graph,
+    items: list[dict[str, str]],
+    *,
+    source: str,
+    surface: str,
+    request: dict[str, Any] | None = None,
+    recall_id: str = "",
+) -> dict[str, Any]:
+    """Rate several memories in one operation (one database save) and log each rating."""
+    rated: list[dict[str, Any]] = []
+    missing: list[str] = []
+    caller = usage_events.caller_from_request(request)
+    for item in items:
+        stable_key = str(item.get("stable_key") or "").strip()
+        node = lookup_node_by_stable_key(graph, stable_key) if stable_key else None
+        if not node:
+            missing.append(stable_key)
+            continue
+        rating = str(item.get("rating") or "neutral")
+        reason = str(item.get("reason") or "")
+        result = record_memory_feedback(graph, stable_key, rating=rating, note=reason, source=source)
+        metadata = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
+        kind = str(node.get("kind") or "")
+        usage_events.record(
+            "feedback",
+            key=stable_key,
+            rating=rating,
+            reason=summary_snippet(reason, limit=300) if reason else "",
+            kind=kind,
+            origin=usage_events.item_origin(kind, str(metadata.get("source") or ""), str(metadata.get("session_title") or "")),
+            surface=surface,
+            recall_id=recall_id,
+            **caller,
+        )
+        rated.append({"stable_key": stable_key, "rating": rating, "score": result.get("feedback_score")})
+    return {"ok": bool(rated), "rated": rated, "missing": missing}
+
+
+def log_recall(payload: dict[str, Any], *, surface: str, request: dict[str, Any] | None = None, took_s: float | None = None) -> None:
+    """Stamp a recall reply with its ``recall_id`` and log what it served (never raises).
+
+    ``request`` carries the caller (client, session, thread, role, area) when a client
+    such as the MCP bridge or ContextOS sent it; a recall that skips the asking
+    session's own memories names that session too.
+    """
+    try:
+        caller = usage_events.caller_from_request(request)
+        if not (request or {}).get("session") and (request or {}).get("exclude_session"):
+            caller["session"] = str(request["exclude_session"])
+        reply_chars = len(json.dumps(payload, default=str))
+        usage_events.record_recall(payload, surface=surface, caller=caller, reply_chars=reply_chars, took_s=took_s)
+    except Exception:
+        return
+
+
+def search_result_keys(payload: dict[str, Any], limit: int = 12) -> list[str]:
+    keys: list[str] = []
+    for field in ("hits", "results", "items"):
+        rows = payload.get(field) if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = row.get("item") if isinstance(row.get("item"), dict) else row
+            key = str(item.get("stable_key") or item.get("stableKey") or "")
+            if key and key not in keys:
+                keys.append(key)
+        if keys:
+            break
+    return keys[:limit]
+
+
+def log_search(
+    payload: dict[str, Any],
+    *,
+    tool_name: str,
+    query: str,
+    surface: str,
+    request: dict[str, Any] | None = None,
+    took_s: float | None = None,
+) -> None:
+    """Log a consult or graph search (lighter than a recall: keys only)."""
+    try:
+        keys = search_result_keys(payload)
+        usage_events.record(
+            "search",
+            tool=tool_name,
+            query=str(query or "")[:160],
+            keys=keys,
+            surface=surface,
+            took_s=round(float(took_s), 3) if took_s is not None else None,
+            **usage_events.caller_from_request(request),
+        )
+    except Exception:
+        return
+
+
+def log_open(node: dict[str, Any], *, surface: str, request: dict[str, Any] | None = None) -> None:
+    try:
+        metadata = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
+        kind = str(node.get("kind") or "")
+        usage_events.record(
+            "open",
+            key=str(node.get("stable_key") or ""),
+            kind=kind,
+            origin=usage_events.item_origin(kind, str(metadata.get("source") or ""), str(metadata.get("session_title") or "")),
+            surface=surface,
+            **usage_events.caller_from_request(request),
+        )
+    except Exception:
+        return
+
+
+def log_write(
+    stable_key: str,
+    *,
+    kind: str,
+    content: str,
+    relations: int,
+    repository_root_path: str | None,
+    surface: str,
+    request: dict[str, Any] | None = None,
+) -> None:
+    try:
+        usage_events.record(
+            "write",
+            key=stable_key,
+            kind=kind,
+            chars=len(str(content or "")),
+            relations=int(relations or 0),
+            repo=Path(repository_root_path).name if repository_root_path else "",
+            surface=surface,
+            **usage_events.caller_from_request(request),
+        )
+    except Exception:
+        return
 
 
 def build_consult_payload(
@@ -13900,8 +14170,39 @@ def write_ack_blocks_success(payload: dict[str, Any]) -> bool:
     return isinstance(ack, dict) and not bool(ack.get("verified"))
 
 
-def print_write_payload(payload: dict[str, Any]) -> None:
-    print(json.dumps(payload, indent=2))
+def brief_write_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """What an agent needs back from a note write: its key and anything that went wrong.
+
+    A blocked or unverified write, or a reply of another shape, is returned whole.
+    """
+    if not isinstance(payload, dict) or payload.get("blocked") or not isinstance(payload.get("item"), dict):
+        return payload
+    if write_ack_blocks_success(payload):
+        return payload
+    item = payload["item"]
+    quality = payload.get("write_quality") if isinstance(payload.get("write_quality"), dict) else {}
+    # A standalone note is the normal case for agent outcome notes, so its warning is left out.
+    warnings = [
+        str(warning.get("code"))
+        for warning in quality.get("warnings") or []
+        if isinstance(warning, dict) and warning.get("code") and warning.get("code") != "missing_semantic_relation"
+    ]
+    brief: dict[str, Any] = {
+        "ok": True,
+        "stable_key": item.get("stable_key") or item.get("stableKey"),
+        "kind": item.get("kind"),
+        "title": item.get("title") or item.get("label"),
+    }
+    if warnings:
+        brief["warnings"] = warnings
+    return brief
+
+
+def print_write_payload(payload: dict[str, Any], *, brief: bool = False) -> None:
+    if brief:
+        print(json.dumps(brief_write_payload(payload), separators=(",", ":")))
+    else:
+        print(json.dumps(payload, indent=2))
     if write_ack_blocks_success(payload):
         raise SystemExit(2)
 
@@ -15925,37 +16226,119 @@ def cmd_context(args: argparse.Namespace) -> None:
 
 def cmd_item(args: argparse.Namespace) -> None:
     tool, workspace, _config, graph = open_workspace_graph(args)
-    if not lookup_node_by_stable_key(graph, str(args.stable_key)):
+    node = lookup_node_by_stable_key(graph, str(args.stable_key))
+    if not node:
         print(json.dumps(blocked_missing_memory_item_payload_for_graph(graph, stable_key=args.stable_key, operation="item"), indent=2))
         raise SystemExit(2)
+    log_open(node, surface="cli")
     payload = build_item_payload(graph, tool=tool, workspace=workspace, stable_key=args.stable_key)
     print(json.dumps(payload, indent=2))
 
 
 def cmd_feedback(args: argparse.Namespace) -> None:
-    tool, workspace, _config, graph = open_workspace_graph(args)
-    if not lookup_node_by_stable_key(graph, str(args.stable_key)):
-        print(json.dumps(blocked_missing_memory_item_payload_for_graph(graph, stable_key=args.stable_key, operation="feedback"), indent=2))
-        raise SystemExit(2)
-    usage = record_memory_feedback(
-        graph,
-        str(args.stable_key),
-        rating=str(getattr(args, "rating", "neutral") or "neutral"),
-        note=str(getattr(args, "note", "") or ""),
-        source=str(getattr(args, "source", "cli") or "cli"),
+    items = parse_feedback_tokens(
+        list(getattr(args, "items", None) or []),
+        rating=str(getattr(args, "rating", "") or ""),
+        reason=str(getattr(args, "note", "") or ""),
     )
-    payload = {
-        "workspace": tool.workspace_payload(workspace),
-        "stable_key": str(args.stable_key),
-        "feedback": usage,
-        "workflow": {
-            "status": "ok",
-            "complete": True,
-            "next_step": "done",
-            "message": "Memory feedback recorded.",
-        },
+    if not items:
+        fail("expected a memory key: autopsy feedback <key> useful|not-useful \"why\"", 2)
+    _tool, _workspace, _config, graph = open_workspace_graph(args)
+    if len(items) == 1 and not lookup_node_by_stable_key(graph, items[0]["stable_key"]):
+        print(json.dumps(blocked_missing_memory_item_payload_for_graph(graph, stable_key=items[0]["stable_key"], operation="feedback"), indent=2))
+        raise SystemExit(2)
+    payload = record_feedback_items(
+        graph,
+        items,
+        source=str(getattr(args, "source", "cli") or "cli"),
+        surface="cli",
+        recall_id=str(getattr(args, "recall_id", "") or ""),
+    )
+    print(json.dumps(payload, separators=(",", ":")))
+    if not payload["rated"]:
+        raise SystemExit(2)
+
+
+def build_usage_graph_payload(graph) -> dict[str, Any]:
+    """Notes and stored ratings in the graph: history from before usage was logged."""
+    imported = sorted(usage_events.IMPORTED_KINDS)
+    notes = {
+        str(row[0] or "unknown"): int(row[1] or 0)
+        for row in result_rows(graph.query(
+            """
+            MATCH (node:SemanticItem)
+            WHERE NOT node.kind IN $imported AND coalesce(node.source_kind, '') <> 'memory_doc'
+            RETURN node.kind, count(node)
+            """,
+            params={"imported": imported},
+        ))
     }
-    print(json.dumps(payload, indent=2))
+    notes_by_day = [
+        {"day": str(row[0] or ""), "count": int(row[1] or 0)}
+        for row in result_rows(graph.query(
+            """
+            MATCH (node:SemanticItem)
+            WHERE NOT node.kind IN $imported AND coalesce(node.source_kind, '') <> 'memory_doc'
+            RETURN substring(coalesce(node.created_at, ''), 0, 10) AS day, count(node)
+            ORDER BY day DESC
+            LIMIT 30
+            """,
+            params={"imported": imported},
+        ))
+    ]
+    rated = result_rows(graph.query(
+        """
+        MATCH (node:MemoryNode)
+        WHERE coalesce(node.positive_feedback_count, 0) + coalesce(node.negative_feedback_count, 0) + coalesce(node.neutral_feedback_count, 0) > 0
+        RETURN node.kind, sum(coalesce(node.positive_feedback_count, 0)), sum(coalesce(node.negative_feedback_count, 0)),
+               sum(coalesce(node.neutral_feedback_count, 0)), count(node)
+        """
+    ))
+    ratings = {
+        str(row[0] or "unknown"): {"useful": int(row[1] or 0), "not-useful": int(row[2] or 0), "neutral": int(row[3] or 0), "items": int(row[4] or 0)}
+        for row in rated
+    }
+    imported_counts = {
+        str(row[0] or "unknown"): int(row[1] or 0)
+        for row in result_rows(graph.query(
+            "MATCH (node:SemanticItem) WHERE node.kind IN $imported RETURN node.kind, count(node)",
+            params={"imported": imported},
+        ))
+    }
+    return {
+        "notes": {"total": sum(notes.values()), "by_kind": notes, "recent_days": notes_by_day},
+        "imported": {"total": sum(imported_counts.values()), "by_kind": imported_counts},
+        "stored_ratings": ratings,
+    }
+
+
+def cmd_usage(args: argparse.Namespace) -> None:
+    event = str(getattr(args, "record", "") or "").strip()
+    if event:
+        try:
+            fields = json.loads(str(getattr(args, "fields", "") or "{}"))
+        except ValueError as exc:
+            fail(f"--fields must be a JSON object: {exc}", 2)
+        if not isinstance(fields, dict):
+            fail("--fields must be a JSON object", 2)
+        fields = {key: value for key, value in fields.items() if key not in {"ts", "event"}}
+        usage_events.record(event, **{**usage_events.caller_fields(), **fields})
+        print(json.dumps({"ok": True, "event": event, "path": str(usage_events.usage_dir())}, separators=(",", ":")))
+        return
+    days = float(getattr(args, "days", 30.0) or 0.0) or None
+    summary = usage_events.report(days)
+    if getattr(args, "graph", False):
+        _tool, _workspace, _config, graph = open_workspace_graph(args)
+        summary["graph"] = build_usage_graph_payload(graph)
+    if getattr(args, "format", "json") == "text":
+        text = usage_events.summary_text(summary)
+        graph_summary = summary.get("graph")
+        if graph_summary:
+            kinds = ", ".join(f"{kind} {count}" for kind, count in sorted(graph_summary["notes"]["by_kind"].items(), key=lambda pair: -pair[1]))
+            text += f"\nIn the graph: {graph_summary['notes']['total']} notes ({kinds}); {graph_summary['imported']['total']} imported conversation items"
+        print(text)
+        return
+    print(json.dumps(summary, indent=2))
 
 
 def current_write_thread_id(explicit_thread_id: str | None = None) -> str | None:
@@ -17333,9 +17716,18 @@ def cmd_create_note(args: argparse.Namespace) -> None:
             payload["created_relations"] = relations
     attach_write_ack_after_write(payload, graph, stable_key=stable_key, operation="create")
     payload["write_quality"] = write_quality
+    if stable_key:
+        log_write(
+            stable_key,
+            kind=kind,
+            content=content,
+            relations=len(relation_specs),
+            repository_root_path=repository_scope_path_from_args(args),
+            surface="cli",
+        )
     refresh_activity_snapshot(graph, tool=tool, workspace=workspace)
     attach_auto_backup_after_write(payload, graph, workspace, reason="create_note")
-    print_write_payload(payload)
+    print_write_payload(payload, brief=bool(getattr(args, "brief", False)))
 
 
 def cmd_update_item(args: argparse.Namespace) -> None:
@@ -19626,6 +20018,8 @@ def build_health_payload(args: argparse.Namespace) -> dict[str, Any]:
     )
     init_targets = [target_status(target) for target in targets]
     managed_targets = sum(1 for target in init_targets if target.get("state") == "managed")
+    outdated_targets = [target["path"] for target in init_targets if target.get("state") == "managed" and not target.get("current")]
+    global_managed = sum(1 for target in init_targets if target.get("scope") == "global" and target.get("state") == "managed")
     backup = latest_backup_status()
     item_count = int(stats.get("itemCount") or 0)
     backup_health = backup_freshness_status(backup, item_count=item_count)
@@ -19654,6 +20048,8 @@ def build_health_payload(args: argparse.Namespace) -> dict[str, Any]:
             "embeddings_configured": bool(config.get("enabled", True)),
             "reranker_configured": bool(reranker_config(config).get("enabled", False)),
             "init_managed_targets": managed_targets,
+            "init_global_managed_targets": global_managed,
+            "init_outdated_targets": outdated_targets,
             "init_target_count": len(init_targets),
             "backup_fresh": bool(backup_health.get("ok")),
             "backup_status": backup_health.get("status"),
@@ -20740,6 +21136,7 @@ def build_parser() -> argparse.ArgumentParser:
             timeline=cmd_timeline,
             history=cmd_history,
             snapshot=cmd_snapshot,
+            usage=cmd_usage,
         ),
         falkordb_lite_path_default=FALKORDB_LITE_PATH_DEFAULT,
         status_window_days_default=STATUS_WINDOW_DAYS_DEFAULT,

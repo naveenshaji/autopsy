@@ -31,6 +31,10 @@ Environment:
   AUTOPSY_INSTALL_MENUBAR_AGENT
                          Set to 0 to skip installing the macOS menu bar
                          LaunchAgent. Defaults to 1 on macOS.
+  AUTOPSY_INSTALL_INSTRUCTIONS
+                         Set to 0 to skip adding Autopsy's short block to the
+                         global agent instructions (~/.claude/CLAUDE.md,
+                         ~/.codex/AGENTS.md, ...). Defaults to 1.
 EOF
 }
 
@@ -199,12 +203,23 @@ if [ "$(uname -s)" = "Darwin" ] && [ "${AUTOPSY_INSTALL_MENUBAR_AGENT:-1}" != "0
   fi
 fi
 
+INSTRUCTIONS_STATE="skipped (AUTOPSY_INSTALL_INSTRUCTIONS=0)"
+if [ "${AUTOPSY_INSTALL_INSTRUCTIONS:-1}" != "0" ]; then
+  if PATH="$BIN_DIR:$PATH" "$BIN_DIR/autopsy" init --global --agent all >/dev/null; then
+    INSTRUCTIONS_STATE="installed"
+  else
+    INSTRUCTIONS_STATE="not installed; run 'autopsy install'"
+    echo "install-global: agent instructions were not installed; run 'autopsy install'" >&2
+  fi
+fi
+
 cat <<EOF
 Installed Autopsy Memory $VERSION
   prefix: $PREFIX
   cellar: $CELLAR_DIR
   opt: $OPT_DIR
   autopsy: $BIN_DIR/autopsy
+  agent instructions: $INSTRUCTIONS_STATE
 EOF
 
 case ":$PATH:" in
@@ -220,5 +235,5 @@ esac
 
 cat <<EOF
 
-Next: run 'autopsy install' to set up agent instructions and warm up the local models.
+Next: run 'autopsy install' to check the setup and warm up the local models.
 EOF
