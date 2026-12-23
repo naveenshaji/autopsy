@@ -3163,6 +3163,25 @@ class AutopsyCLIContractTests(unittest.TestCase):
             self.assertTrue(Path(str(lite_path) + ".settings").exists())
             self.assertTrue(cli.memory_database_guard_sidecar_path(lite_path).exists())
 
+    def test_unreadable_falkordb_lite_settings_are_moved_aside(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lite_path = Path(temp_dir) / "autopsy-memory.db"
+            settings_path = Path(str(lite_path) + ".settings")
+
+            self.assertIsNone(cli.backup_unreadable_falkordb_lite_settings(str(lite_path)))
+
+            settings_path.write_text(json.dumps({"pidfile": "/run/x.pid"}), encoding="utf-8")
+            self.assertIsNone(cli.backup_unreadable_falkordb_lite_settings(str(lite_path)))
+            self.assertTrue(settings_path.exists())
+
+            for broken in ("", "{\"pidfile\": ", "[]", "{}"):
+                settings_path.write_text(broken, encoding="utf-8")
+                backup = cli.backup_unreadable_falkordb_lite_settings(str(lite_path))
+                self.assertIsNotNone(backup, broken)
+                self.assertFalse(settings_path.exists())
+                self.assertEqual(Path(backup).read_text(encoding="utf-8"), broken)
+                Path(backup).unlink()
+
     def test_repair_embedded_snapshot_can_select_latest_valid_backup(self):
         parser = cli.build_parser()
         with tempfile.TemporaryDirectory() as temp_dir:

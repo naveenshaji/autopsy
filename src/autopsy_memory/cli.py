@@ -2483,6 +2483,7 @@ def ensure_falkordb_lite_graph(
     try:
         client = _FALKORDB_LITE_CLIENTS.get(resolved_path)
         if client is None:
+            backup_unreadable_falkordb_lite_settings(resolved_path)
             client = FalkorDBLite(resolved_path, serverconfig=serverconfig)
         _FALKORDB_LITE_CLIENTS[resolved_path] = client
         _FALKORDB_LITE_GRAPH_NAMES.setdefault(resolved_path, set()).add(graph_name)
@@ -2649,6 +2650,28 @@ def backup_stale_falkordb_lite_settings(lite_path: str | None) -> str | None:
     backup_path = settings_path.with_name(settings_path.name + ".stale-" + time.strftime("%Y%m%d%H%M%S"))
     settings_path.replace(backup_path)
     return str(backup_path)
+
+
+def backup_unreadable_falkordb_lite_settings(lite_path: str | None) -> str | None:
+    """Move aside a redislite settings registry that isn't valid JSON.
+
+    redislite truncates and rewrites <db>.settings when it starts its server and
+    json.load()s it on every open. A power-off or crash between the two leaves an
+    empty file, and from then on every open fails with "Expecting value: line 1
+    column 1 (char 0)" until the file is removed (23 Dec 2026: recall and imports
+    failed for the whole boot)."""
+    if not lite_path:
+        return None
+    settings_path = Path(str(Path(lite_path).expanduser()) + ".settings")
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(settings, dict) and settings.get("pidfile"):
+            return None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        pass
+    return backup_stale_falkordb_lite_settings(lite_path)
 
 
 def falkordb_lite_client_rollback_risk(client, resolved_path: str) -> dict[str, Any]:
