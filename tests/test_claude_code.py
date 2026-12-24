@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest import mock
 
-from autopsy_memory import claude_code, cli, mcp_bridge
+from autopsy_memory import claude_code, cli, mcp_bridge, recall
 
 
 def entry(kind, **fields):
@@ -58,7 +58,7 @@ class ClaudeCodeTranscriptTests(unittest.TestCase):
         self.assertEqual(exchange["prompt"], "Make the dock smaller")
         self.assertIn("<canvas-thread>", exchange["context"])
         self.assertIn("User (while Claude worked): and no bounce please", exchange["text"])
-        self.assertIn("Done: smaller icons, no bounce.", exchange["text"])
+        self.assertIn("Done: smaller icons, no bounce.", exchange["text"])   # a short last message takes earlier ones along
         self.assertIn("Continuing after the recap.", exchange["text"])   # compaction is mid-turn
         self.assertNotIn("private", exchange["text"])
         self.assertNotIn("task-notification", exchange["text"])
@@ -87,13 +87,63 @@ class ClaudeCodeTranscriptTests(unittest.TestCase):
         self.assertEqual("".join(passages).replace("\n", "").replace(" ", ""), text.replace("\n", "").replace(" ", ""))
 
 
+def turn(*replies, prompt="Why is it slow?", uuid="t1"):
+    lines = [entry("user", uuid=uuid, timestamp="2026-12-01T00:00:00.000Z", message={"role": "user", "content": prompt})]
+    for number, reply in enumerate(replies):
+        lines.append(entry("assistant", uuid=f"{uuid}-{number}", timestamp=f"2026-12-01T00:0{number + 1}:00.000Z",
+                           message={"role": "assistant", "content": [{"type": "text", "text": reply}]}))
+    return lines
+
+
+class StoredTextTests(unittest.TestCase):
+    def test_only_the_answer_is_kept_of_a_long_turn(self):
+        answer = "It saved the whole database after every write. " * 10
+        exchange = claude_code.parse_transcript(turn("Let me look at the logs.", "Now the profiler.", answer))["exchanges"][0]
+        self.assertEqual(exchange["text"], f"User: Why is it slow?\n\nClaude: {answer.strip()}")
+
+    def test_files_are_kept_beside_the_text_and_still_count_as_a_change(self):
+        def with_file(name):
+            use = {"type": "tool_use", "name": "Edit", "input": {"file_path": name}}
+            return claude_code.parse_transcript(turn("Done.") + [entry("assistant", uuid="x", timestamp="2026-12-01T00:01:00.000Z",
+                                                 message={"role": "assistant", "content": [use]})])["exchanges"][0]
+        first, second = with_file("/p/a.py"), with_file("/p/b.py")
+        self.assertEqual(first["files"], ["/p/a.py"])
+        self.assertNotIn("a.py", first["text"])
+        self.assertNotEqual(first["sha"], second["sha"])
+
+    def test_repeats_are_left_out(self):
+        exchanges = [
+            {"uuid": "1", "kind": "exchange", "prompt": "a"}, {"uuid": "2", "kind": "summary", "prompt": "recap 1"},
+            {"uuid": "3", "kind": "report", "prompt": "Report from worker “X” (finished a turn):\nDone."},
+            {"uuid": "4", "kind": "report", "prompt": "Report from goal “Y” (escalation):\nStuck."},
+            {"uuid": "5", "kind": "summary", "prompt": "recap 2"},
+        ]
+        keep, left_out = claude_code.stored_exchanges(exchanges)
+        self.assertEqual([exchange["uuid"] for exchange in keep], ["1", "4", "5"])
+        self.assertEqual([exchange["uuid"] for exchange in left_out], ["2", "3"])
+
+    def test_old_stored_text_becomes_todays_shape_and_stays_put(self):
+        commentary = "\n\n".join(f"Step {number}: looking around." for number in range(200))
+        answer = "It saved the whole database after every write."
+        old = ('User: <from-agent thread="o" title="Boss">\nWhy is it slow?\n</from-agent>\n\n'
+               f"User (while Claude worked): and fix it\n\nClaude: {commentary}\n\n{answer}\n\nFiles: /p/a.py, /p/b.py")
+        slim = claude_code.slim_stored_text(old)
+        self.assertTrue(slim.startswith("Agent “Boss”: Why is it slow?\n\nUser (while Claude worked): and fix it\n\nClaude: Step "))
+        self.assertTrue(slim.endswith(answer))
+        self.assertLess(len(slim), 2600)
+        self.assertEqual(claude_code.slim_stored_text(slim), slim)
+        self.assertEqual(claude_code.slim_stored_text("Summary of the conversation so far:\n\nx\n\nClaude: y", "recap"),
+                         "Summary of the conversation so far:\n\nx\n\nClaude: y")
+
+
 class RememberHelperTests(unittest.TestCase):
     def test_fulltext_query_drops_stopwords(self):
-        self.assertEqual(cli.remember_fulltext_query("What did we decide about the dock?"), "decide|dock")
+        self.assertEqual(recall.fulltext_query("What did we decide about the dock?"), "decide|dock")
 
     def test_embedding_text_skips_summary_that_repeats_body(self):
         text = cli.embedding_text_for_item("Title", "Body starts here…", "Body starts here and goes on")
         self.assertEqual(text, "Title\nBody starts here and goes on")
+        self.assertEqual(cli.embedding_text_for_item("Title", "1 Dec · shop — Title → Fixed", "Body"), "Title\nBody")
 
 
 class McpFramingTests(unittest.TestCase):
@@ -118,6 +168,7 @@ class McpFramingTests(unittest.TestCase):
 
     def test_compact_response_is_defined(self):
         self.assertEqual(mcp_bridge.compact_response({"a": [1, "é"]}), '{"a":[1,"é"]}')
+        self.assertEqual(mcp_bridge.compact_response("1. A memory"), "1. A memory")
 
 
 def codex(kind, payload, ts="2026-11-18T23:11:49.000Z"):
@@ -241,6 +292,9 @@ class HostContextTests(unittest.TestCase):
                          "Report from worker “Dock fix”: The bounce came from a stale animation.")
         goal = self.by_uuid["h4"]
         self.assertTrue(goal["text"].startswith("Report from goal “Outreach” (escalation):\nRun 4 (daily) done."))
+
+    def test_another_agents_words_are_not_the_users(self):
+        self.assertTrue(self.by_uuid["h1"]["text"].startswith("Agent “Orchestrator”: Fix the dock bounce.\n\n"))
 
     def test_legacy_archived_areas_line_is_context(self):
         legacy = ('<areas>\n- a-1 "Dock"\n</areas>\nArchived areas: a-2 "Old". Never route to them or make a new area in '

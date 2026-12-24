@@ -1422,14 +1422,23 @@ def handle_memory_remember(payload: dict) -> dict:
             workspace=workspace,
             config=embeddings_config,
             query=str(request.get('query') or ''),
-            limit=max(1, int(request.get('limit') or 6)),
+            limit=max(1, int(request.get('limit') or 5)),
             project=str(request.get('project') or ''),
             exclude_session=str(request.get('exclude_session') or ''),
+            exclude_keys=list_request_argument(request, 'exclude_keys'),
+            caller=module.usage_events.origin_from_request(request),
             min_similarity=request.get('min_similarity'),
+            min_usefulness=request.get('min_usefulness'),
         )
-        log_recall = getattr(module, 'log_recall', None)
-        if callable(log_recall):
-            log_recall(response, surface=str(request.get('surface') or 'worker'), request=request, took_s=time.perf_counter() - started)
+        as_text = str(request.get('format') or '') == 'text'
+        module.log_recall(response, surface=str(request.get('surface') or 'worker'), request=request,
+                          took_s=time.perf_counter() - started, as_json=not as_text)
+        if as_text:
+            response = {
+                'text': module.recall_ranking.render_text(response, item_command='autopsy_memory_item with its key',
+                                                          feedback_command='autopsy_memory_feedback (all in one call)'),
+                'recall_id': response.get('recall_id'),
+            }
         return response
 
     return run_falkor_operation(falkor, remember)
@@ -1456,13 +1465,18 @@ def handle_memory_import_session(payload: dict) -> dict:
             max_events=max(1, int(request.get('max_events') or 200)),
             dry_run=bool(request.get('dry_run')),
             repository_root_path=str(request.get('repository_root_path') or request.get('repo') or '') or None,
+            area=str(request.get('area') or ''),
         )
         if not bool(request.get('dry_run')) and str((response.get('workflow') or {}).get('status') or '') == 'ok':
             module.refresh_activity_snapshot(graph, tool=tool, workspace=workspace)
             attach_auto_backup_after_worker_write(module, response, graph, workspace, reason='worker_import_session', operation='import_session')
         return response
 
-    return run_falkor_operation(falkor, import_session)
+    def import_with_few_saves(graph):
+        with module.coalesced_guard_saves(graph, module.IMPORT_SAVE_INTERVAL_SECONDS):
+            return import_session(graph)
+
+    return run_falkor_operation(falkor, import_with_few_saves)
 
 
 def handle_memory_feedback(payload: dict) -> dict:
@@ -1651,6 +1665,7 @@ def handle_memory_graph_note_create(payload: dict) -> dict:
             namespaces=list_request_argument(request, 'namespaces'),
             entity_scopes=list_request_argument(request, 'entity_scopes'),
             metadata=metadata_request_argument(request),
+            written_in=module.usage_events.origin_from_request(request),
         )
         stable_key = module.payload_item_stable_key(response)
         if stable_key:

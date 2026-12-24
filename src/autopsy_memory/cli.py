@@ -36,6 +36,7 @@ from . import claude_code as claude_code_sessions
 from . import onnx_models
 from . import context_state
 from . import id_repair
+from . import recall as recall_ranking
 from . import usage as usage_events
 from .doctor import import_check, installed_autopsy_command_check, python_version_check
 from .init import build_init_payload, cmd_init, instruction_targets, smoke_tests, target_status
@@ -1114,9 +1115,10 @@ def embedding_text_for_item(label: str, summary: str, detail_content: str) -> st
     """What a memory's vector is computed from: its title, preview and the head of its body."""
     detail = str(detail_content or "").strip()
     summary = str(summary or "").strip()
-    if summary and detail.startswith(summary.rstrip("…. ")[:200]):
-        summary = ""  # the preview is just the start of the body
-    parts = [str(label or "").strip(), summary]
+    label = str(label or "").strip()
+    if summary and (detail.startswith(summary.rstrip("…. ")[:200]) or (label and label in summary)):
+        summary = ""  # the preview is just the start of the body, or the title again
+    parts = [label, summary]
     if detail:
         parts.append(detail[:EMBEDDING_TEXT_DETAIL_CHARS])
     return "\n".join(part for part in parts if part)
@@ -2177,6 +2179,9 @@ def set_memory_database_guard_graph_generation(
 MEMORY_GUARD_SAVE_WAIT_SECONDS = 60.0
 # Inside a coalesced operation, a guarded write saves the database at most this often.
 MEMORY_GUARD_COALESCE_SECONDS = 1.0
+# ... and an import at most this often: what an interruption loses is imported again, and each save
+# writes the whole database while everything else waits.
+IMPORT_SAVE_INTERVAL_SECONDS = 30.0
 
 
 def persist_memory_database_guard_graph(graph) -> None:
@@ -5675,10 +5680,12 @@ def update_memory_node(
     graph.query(
         """
         MATCH (node:MemoryNode {stable_key: $stable_key})
-        WHERE node.embedding IS NOT NULL AND coalesce(node.search_text, '') <> $search_text
+        WHERE node.embedding IS NOT NULL AND (
+            coalesce(node.label, '') <> $label OR coalesce(node.summary, '') <> $summary
+            OR coalesce(node.detail_content, '') <> $detail_content)
         SET node.embedding = null
         """,
-        params={"stable_key": stable_key, "search_text": search_text},
+        params={"stable_key": stable_key, "label": label, "summary": summary, "detail_content": detail_content},
     )
     graph.query(
         """
@@ -6423,6 +6430,7 @@ def build_import_session_payload(
     max_events: int = 200,
     dry_run: bool = False,
     repository_root_path: str | None = None,
+    area: str = "",
 ) -> dict[str, Any]:
     if str(source or "").strip().lower() in claude_code_sessions.SOURCE_LABELS:
         return build_import_claude_code_payload(
@@ -6433,6 +6441,7 @@ def build_import_session_payload(
             title=title,
             dry_run=dry_run,
             repository_root_path=repository_root_path,
+            area=area,
         )
     source_path = Path(path).expanduser().resolve(strict=False)
     if not source_path.exists() or not source_path.is_file():
@@ -6620,7 +6629,7 @@ def claude_code_timestamp(value: str) -> str:
 def write_claude_code_passages(
     graph,
     *,
-    exchange: dict[str, Any],
+    text: str,
     event_key: str,
     label: str,
     session_key: str,
@@ -6632,15 +6641,19 @@ def write_claude_code_passages(
     timestamp: str,
     origin: str,
     harness: str = "claude-code",
+    area: str = "",
 ) -> int:
-    """Store an exchange's passages as their own searchable, embeddable memories.
+    """Store a long exchange's passages as their own searchable, embeddable memories.
 
-    Passage keys are positional (``<exchange>/p<n>``): when a live exchange grows,
-    changed passages are rewritten (and re-embedded) and surplus ones removed.
+    An exchange that is one passage is found by its own text and gets none. Passage keys are
+    positional (``<exchange>/p<n>``): when a live exchange grows, changed passages are
+    rewritten (and re-embedded) and surplus ones removed.
     """
-    passages = claude_code_sessions.split_passages(str(exchange.get("text") or ""))
+    passages = claude_code_sessions.split_passages(text)
+    if len(passages) < 2:
+        passages = []
     total = len(passages)
-    for number, text in enumerate(passages, start=1):
+    for number, passage in enumerate(passages, start=1):
         passage_key = f"{event_key}/p{number}"
         is_new = lookup_node_by_stable_key(graph, passage_key) is None
         upsert_memory_node(
@@ -6648,15 +6661,16 @@ def write_claude_code_passages(
             kind="passage",
             stable_key=passage_key,
             # no "of total" in the label: a growing exchange must not re-embed every passage
-            label=f"{label} ({number})" if total > 1 else label,
-            summary=summary_snippet(text, limit=280),
-            detail_content=text,
+            label=f"{label} ({number})",
+            summary=summary_snippet(passage, limit=280),
+            detail_content=passage,
             confidence=0.84,
             source_kind=harness,
             timestamp=ended,
             origin=origin,
             tags=tags + ["passage"],
-            metadata={"source": harness, "session_id": session_id, "project": project, "started": started},
+            metadata={"source": harness, "session_id": session_id, "project": project, "started": started,
+                      **({"area": area} if area else {})},
         )
         graph.query(
             """
@@ -6679,6 +6693,43 @@ def write_claude_code_passages(
     return total
 
 
+def delete_exchanges(graph, stable_keys: list[str]) -> int:
+    """Remove imported exchanges with their passages (each batch in one query, so never half)."""
+    removed = 0
+    for start in range(0, len(stable_keys), 200):
+        rows = result_rows(graph.query(
+            """
+            MATCH (node:MemoryNode)
+            WHERE node.kind IN ['timeline_event', 'passage']
+              AND (node.stable_key IN $keys OR node.parent_stable_key IN $keys)
+            DETACH DELETE node
+            RETURN count(node)
+            """,
+            params={"keys": stable_keys[start:start + 200]},
+        ))
+        removed += int(rows[0][0] or 0) if rows else 0
+    return removed
+
+
+def set_session_area(graph, session_key: str, area: str) -> int:
+    """Record the host's area for a session on all of its stored moments."""
+    rows = result_rows(graph.query(
+        "MATCH (node:MemoryNode) WHERE node.session_stable_key = $session_key RETURN node.stable_key, node.memory_metadata",
+        params={"session_key": session_key},
+    ))
+    changed = []
+    for row in rows:
+        metadata = item_memory_metadata({"memory_metadata": str(row[1] or "{}")})
+        if metadata.get("area") != area:
+            changed.append([str(row[0]), serialize_memory_metadata({**metadata, "area": area})])
+    for start in range(0, len(changed), 500):
+        graph.query(
+            "UNWIND $rows AS row MATCH (node:MemoryNode {stable_key: row[0]}) SET node.memory_metadata = row[1]",
+            params={"rows": changed[start:start + 500]},
+        )
+    return len(changed)
+
+
 @coalesce_guard_saves
 def build_import_claude_code_payload(
     graph,
@@ -6689,12 +6740,16 @@ def build_import_claude_code_payload(
     title: str = "",
     dry_run: bool = False,
     repository_root_path: str | None = None,
+    area: str = "",
 ) -> dict[str, Any]:
     """Import (or refresh) one Claude Code session as conversation exchanges.
 
     Idempotent and incremental: the session is keyed by its session id and each
     exchange by its prompt uuid, so a live transcript can be re-imported as it
-    grows; only exchanges whose content changed are written.
+    grows; only exchanges whose content changed are written, and nothing at all when
+    none did. Exchanges that only repeat others (``stored_exchanges``) are left out, and
+    removed if an earlier version stored them. ``area`` is the host's name for what the
+    session works on, kept from the last import when not given.
     """
     source_path = Path(path).expanduser().resolve(strict=False)
     if not source_path.exists() or not source_path.is_file():
@@ -6704,7 +6759,7 @@ def build_import_claude_code_payload(
     harness_name = {"codex": "Codex"}.get(harness, "Claude Code")
     session_id = str(parsed.get("session_id") or source_path.stem)
     session_key = claude_code_sessions.session_stable_key(session_id, harness)
-    exchanges = list(parsed.get("exchanges") or [])
+    exchanges, left_out = claude_code_sessions.stored_exchanges(list(parsed.get("exchanges") or []))
     session_title = str(title or "").strip() or str(parsed.get("title") or "") or f"{harness_name} session {session_id[:8]}"
     cwd = str(parsed.get("cwd") or "")
     repo_root = str(repository_root_path or "").strip()
@@ -6727,6 +6782,12 @@ def build_import_claude_code_payload(
             params={"session_key": session_key},
         ))
         existing = {str(row[0]): str(row[1]) for row in rows if row and row[0]}
+    session_node = lookup_node_by_stable_key(graph, session_key) if graph is not None else None
+    stored = remember_moment_facts(graph, [session_key]).get(session_key, {}) if session_node is not None else {}
+    stored_area = str((stored.get("metadata") or {}).get("area") or "")
+    area = str(area or "").strip() or stored_area
+    surplus = [key for key in (claude_code_sessions.exchange_stable_key(session_id, str(exchange["uuid"]), harness)
+                               for exchange in left_out) if key in existing]
 
     planned: list[dict[str, Any]] = []
     for exchange in exchanges:
@@ -6781,6 +6842,7 @@ def build_import_claude_code_payload(
             "new": sum(1 for item in planned if item["status"] == "new"),
             "updated": sum(1 for item in planned if item["status"] == "updated"),
             "unchanged": sum(1 for item in planned if item["status"] == "unchanged"),
+            "removed": len(surplus),
         },
     }
     if dry_run:
@@ -6793,6 +6855,25 @@ def build_import_claude_code_payload(
         return payload
 
     timestamp = utc_now_iso()
+    session_metadata = {
+        "source": harness,
+        "session_id": session_id,
+        "project": project,
+        "cwd": cwd,
+        "branch": str(parsed.get("branch") or ""),
+        "started": started,
+        "ended": ended,
+        "exchanges": len(exchanges),
+        "format": claude_code_sessions.FORMAT_VERSION,
+        "transcript": str(source_path),
+        **({"area": area} if area else {}),
+    }
+    if not changed and not surplus and stored.get("text") == session_detail and stored.get("metadata") == normalize_memory_metadata(session_metadata):
+        payload["embeddings"] = {"embedded": 0, "pending": None}
+        payload["imported"] = {"session_node": session_key, "event_nodes": 0, "timestamp": timestamp}
+        payload["workflow"] = {"status": "ok", "complete": True, "next_step": "done",
+                               "message": f"{harness_name} session is already up to date."}
+        return payload
     origin = "claude_code_import"
     tags = [harness, "conversation"] + ([f"project:{project}"] if project else [])
     workspace_key = ensure_workspace_node(graph, workspace, timestamp=timestamp, origin=origin)
@@ -6801,7 +6882,7 @@ def build_import_claude_code_payload(
         repo_key = ensure_repository_node(
             graph, {"root_path": canonical_repository_stable_key(graph, repo_root) or repo_root}, timestamp=timestamp, origin=origin
         )
-    session_is_new = lookup_node_by_stable_key(graph, session_key) is None
+    session_is_new = session_node is None
     upsert_memory_node(
         graph,
         kind="timeline",
@@ -6814,17 +6895,7 @@ def build_import_claude_code_payload(
         timestamp=ended,
         origin=origin,
         tags=tags,
-        metadata={
-            "source": harness,
-            "session_id": session_id,
-            "project": project,
-            "cwd": cwd,
-            "branch": str(parsed.get("branch") or ""),
-            "started": started,
-            "ended": ended,
-            "exchanges": len(exchanges),
-            "transcript": str(source_path),
-        },
+        metadata=session_metadata,
     )
     graph.query(
         """
@@ -6846,6 +6917,10 @@ def build_import_claude_code_payload(
     upsert_structural_edge(graph, from_stable_key=session_key, to_stable_key=repo_key or workspace_key,
                            relation="about" if repo_key else "belongs_to", timestamp=timestamp, origin=origin)
 
+    if surplus:
+        delete_exchanges(graph, surplus)
+    if area and area != stored_area and existing:
+        set_session_area(graph, session_key, area)
     previous_key = ""
     keys_in_order = [item["stable_key"] for item in planned]
     for position, item in enumerate(planned):
@@ -6884,6 +6959,7 @@ def build_import_claude_code_payload(
                 "ended": exchange_ended,
                 "files": list(exchange.get("files") or []),
                 "tools": dict(exchange.get("tools") or {}),
+                **({"area": area} if area else {}),
             },
         )
         graph.query(
@@ -6909,7 +6985,7 @@ def build_import_claude_code_payload(
         )
         write_claude_code_passages(
             graph,
-            exchange=exchange,
+            text=str(exchange.get("text") or ""),
             event_key=event_key,
             label=label,
             session_key=session_key,
@@ -6921,6 +6997,7 @@ def build_import_claude_code_payload(
             timestamp=timestamp,
             origin=origin,
             harness=harness,
+            area=area,
         )
         if item["status"] == "new":
             upsert_structural_edge(graph, from_stable_key=event_key, to_stable_key=session_key, relation="part_of", timestamp=timestamp, origin=origin)
@@ -6944,26 +7021,213 @@ def build_import_claude_code_payload(
         "status": "ok",
         "complete": True,
         "next_step": "done",
-        "message": f"{harness_name} session imported: {payload['changes']['new']} new, {payload['changes']['updated']} updated exchanges.",
+        "message": f"{harness_name} session imported: {payload['changes']['new']} new, {payload['changes']['updated']} updated"
+                   + (f", {len(surplus)} removed" if surplus else "") + " exchanges.",
     }
     return payload
 
 
+def stored_conversations(graph) -> list[dict[str, Any]]:
+    """Every imported conversation in memory, newest first, with the format it is stored in."""
+    rows = result_rows(graph.query(
+        """
+        MATCH (node:MemoryNode)
+        WHERE node.kind = 'timeline' AND node.source_kind IN $harnesses
+        RETURN node.stable_key, node.label, node.source_kind, node.memory_metadata, coalesce(node.session_source_path, ''),
+               coalesce(node.updated_at, '')
+        """,
+        params={"harnesses": ["claude-code", "codex"]},
+    ))
+    conversations = []
+    for row in rows:
+        metadata = item_memory_metadata({"memory_metadata": str(row[3] or "{}")})
+        conversations.append({
+            "stable_key": str(row[0]), "title": str(row[1] or ""), "harness": str(row[2] or ""), "metadata": metadata,
+            "transcript": str(metadata.get("transcript") or row[4] or ""), "updated_at": str(row[5] or ""),
+            "format": int(metadata.get("format") or 0),
+        })
+    return sorted(conversations, key=lambda item: item["updated_at"], reverse=True)
+
+
+@coalesce_guard_saves
+def convert_stored_conversation(graph, conversation: dict[str, Any]) -> dict[str, int]:
+    """Bring a conversation whose transcript is gone to the current format, from what memory holds.
+
+    Cut off partway, it simply runs again: every step gives the same result twice, and the
+    conversation only counts as converted once all of it is.
+    """
+    session_key = conversation["stable_key"]
+    rows = result_rows(graph.query(
+        """
+        MATCH (node:MemoryNode)
+        WHERE node.session_stable_key = $session_key AND node.kind = 'timeline_event'
+        RETURN node.stable_key, node.label, coalesce(node.summary, ''), coalesce(node.detail_content, ''), node.memory_metadata,
+               coalesce(node.memory_tags, ''), coalesce(node.confidence, 0.86), coalesce(node.updated_at, ''), coalesce(node.origin, ''),
+               coalesce(node.session_event_timestamp, '')
+        ORDER BY node.session_event_timestamp, node.session_index
+        """,
+        params={"session_key": session_key},
+    ))
+    exchanges = [{"stable_key": str(row[0]), "row": row, "metadata": item_memory_metadata({"memory_metadata": str(row[4] or "{}")})} for row in rows]
+    for exchange in exchanges:
+        role = str(exchange["metadata"].get("role") or "exchange")
+        exchange["kind"] = "summary" if role == "recap" else role
+        exchange["prompt"] = str(exchange["row"][3])
+    kept, left_out = claude_code_sessions.stored_exchanges(exchanges)
+    if left_out:
+        delete_exchanges(graph, [exchange["stable_key"] for exchange in left_out])
+    timestamp, harness = utc_now_iso(), conversation["harness"]
+    session = conversation["metadata"]
+    for exchange in kept:
+        row, metadata = exchange["row"], exchange["metadata"]
+        text = claude_code_sessions.slim_stored_text(str(row[3]), str(metadata.get("role") or "exchange"))
+        ended, tags = str(row[7]) or timestamp, item_memory_tags({"memory_tags": str(row[5])})
+        upsert_memory_node(
+            graph, kind="timeline_event", stable_key=exchange["stable_key"], label=str(row[1] or ""), summary=str(row[2]),
+            detail_content=text, confidence=float(row[6]), source_kind=harness, timestamp=ended, origin=str(row[8]),
+            tags=tags, metadata=metadata,
+        )
+        write_claude_code_passages(
+            graph, text=text, event_key=exchange["stable_key"], label=str(row[1] or ""), session_key=session_key,
+            session_id=str(session.get("session_id") or ""), project=str(metadata.get("project") or ""),
+            started=str(row[9]) or ended, ended=ended, tags=[tag for tag in tags if tag not in {"recap", "report"}],
+            timestamp=timestamp, origin=str(row[8]), harness=harness, area=str(metadata.get("area") or ""),
+        )
+    graph.query(
+        "MATCH (node:MemoryNode {stable_key: $stable_key}) SET node.memory_metadata = $metadata",
+        params={"stable_key": session_key, "metadata": serialize_memory_metadata(
+            {**session, "exchanges": len(kept), "format": claude_code_sessions.FORMAT_VERSION})},
+    )
+    return {"kept": len(kept), "removed": len(left_out)}
+
+
+def note_origins(graph, areas_by_note: dict[str, str]) -> list[tuple[str, dict[str, Any]]]:
+    """Notes that don't say which project they belong to, but whose links or history do: ``(key, new metadata)``."""
+    rows = result_rows(graph.query(
+        """
+        MATCH (node:SemanticItem)
+        WHERE node.kind IN $kinds
+        OPTIONAL MATCH (node)-[:ABOUT]->(repo:Repository)
+        RETURN node.stable_key, node.memory_metadata, collect(repo.stable_key)
+        """,
+        params={"kinds": list(recall_ranking.NOTE_KINDS)},
+    ))
+    found = []
+    for row in rows:
+        metadata = item_memory_metadata({"memory_metadata": str(row[1] or "{}")})
+        folder = str(metadata.get("worktree") or "") if not row[2] else str(row[2][0])
+        added = {}
+        if folder and not metadata.get("project"):
+            added["project"] = usage_events.project_of(folder) or Path(folder).name
+        if areas_by_note.get(str(row[0])) and not metadata.get("area"):
+            added["area"] = areas_by_note[str(row[0])]
+        if added:
+            found.append((str(row[0]), {**metadata, **added}))
+    return found
+
+
+UPGRADE_STATE_NAME = "conversation-upgrade.json"
+
+
+def upgrade_backup(graph, workspace: dict[str, Any]) -> dict[str, Any]:
+    """One full backup from before the first conversion, kept for good and proven restorable."""
+    state_path = Path(APP_SUPPORT_DIR_DEFAULT) / "Activity" / UPGRADE_STATE_NAME
+    try:
+        known = json.loads(state_path.read_text(encoding="utf-8")).get(str(claude_code_sessions.FORMAT_VERSION)) or {}
+    except (OSError, ValueError):
+        known = {}
+    if known.get("backup") and backup_storage.verify_backup_snapshot(known["backup"], require_manifest=True)["valid"]:
+        return {**known, "status": "taken_before"}
+    written = backup_storage.write_backup_snapshot(
+        export_memory_payload(graph, workspace=workspace, include_operational=True), app_support=APP_SUPPORT_DIR_DEFAULT,
+    )
+    path = Path(written["written"])
+    if not backup_is_restorable(path):
+        fail(f"The backup {path} does not pass the restore checks, so nothing was changed.", 1)
+    Path(str(path) + backup_retention.KEEP_SUFFIX).touch()   # retention leaves it alone
+    record = {"backup": str(path), "bytes": written["bytes"], "taken_at": written["created_at"]}
+    write_json_atomic(state_path, {str(claude_code_sessions.FORMAT_VERSION): record})
+    return {**record, "status": "created"}
+
+
+def build_upgrade_memory_payload(
+    graph,
+    *,
+    tool,
+    workspace: dict[str, Any],
+    config: dict[str, Any],
+    apply: bool = False,
+    limit: int = 0,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Bring conversations stored by an earlier version to the current format, and say where notes belong.
+
+    A conversation is imported again from its transcript, or converted from memory when the
+    transcript is gone. One at a time, each marked when it is done, so this can be stopped
+    at any moment and run again; memory stays usable throughout.
+    """
+    waiting = [item for item in stored_conversations(graph) if item["format"] < claude_code_sessions.FORMAT_VERSION]
+    areas = usage_events.recorded_areas()
+    notes = note_origins(graph, areas["notes"])
+    payload: dict[str, Any] = {
+        "workspace": tool.workspace_payload(workspace),
+        "mode": "apply" if apply else "plan",
+        "waiting": {
+            "conversations": len(waiting),
+            "from_transcript": sum(1 for item in waiting if Path(item["transcript"] or "/nowhere").is_file()),
+            "from_memory": sum(1 for item in waiting if not Path(item["transcript"] or "/nowhere").is_file()),
+            "notes_without_project": len(notes),
+        },
+    }
+    if not apply or not (waiting or notes):
+        done = not (waiting or notes)
+        payload["workflow"] = {"status": "ok" if done else "dry_run", "complete": done, "next_step": "done" if done else "apply",
+                               "message": "Memory is in the current format." if done else
+                               "Run autopsy upgrade-memory --apply (it takes a backup first and can be stopped and run again)."}
+        return payload
+    payload["backup"] = upgrade_backup(graph, workspace)
+    done = {"conversations": 0, "exchanges_removed": 0, "notes": 0}
+    failed: list[dict[str, str]] = []
+    with coalesced_guard_saves(graph, IMPORT_SAVE_INTERVAL_SECONDS):
+        for start in range(0, len(notes), 500):
+            graph.query(
+                "UNWIND $rows AS row MATCH (node:MemoryNode {stable_key: row[0]}) SET node.memory_metadata = row[1]",
+                params={"rows": [[key, serialize_memory_metadata(metadata)] for key, metadata in notes[start:start + 500]]},
+            )
+        done["notes"] = len(notes)
+        for number, conversation in enumerate(waiting[:limit] if limit else waiting, start=1):
+            area = str(conversation["metadata"].get("area") or areas["sessions"].get(conversation["stable_key"], ""))
+            try:
+                if Path(conversation["transcript"] or "/nowhere").is_file():
+                    result = build_import_claude_code_payload(
+                        graph, tool=tool, workspace=workspace, path=conversation["transcript"], area=area,
+                        title=conversation["title"] if conversation["harness"] == "codex" else "",
+                    )
+                    done["exchanges_removed"] += int(result["changes"]["removed"])
+                    if result["session"]["stable_key"] != conversation["stable_key"]:
+                        raise RuntimeError(f"its transcript now belongs to {result['session']['stable_key']}")
+                else:
+                    if area and area != conversation["metadata"].get("area"):
+                        set_session_area(graph, conversation["stable_key"], area)
+                        conversation["metadata"]["area"] = area
+                    done["exchanges_removed"] += convert_stored_conversation(graph, conversation)["removed"]
+                    embed_pending_items(graph, config)
+                done["conversations"] += 1
+            except MemoryDatabaseRollbackError:
+                raise
+            except Exception as exc:   # one bad conversation must not keep the others from it
+                failed.append({"stable_key": conversation["stable_key"], "error": str(exc)})
+            if progress and (number % 25 == 0 or number == len(waiting)):
+                progress(f"{number} of {len(waiting)} conversations")
+    left = len(waiting) - done["conversations"]
+    payload["done"], payload["failed"] = done, failed[:25]
+    payload["workflow"] = {"status": "ok" if not failed else "partial", "complete": not left, "next_step": "done" if not left else "apply",
+                           "message": f"{done['conversations']} conversations upgraded, {left} left." if left else
+                           f"All {done['conversations']} conversations are in the current format."}
+    return payload
+
+
 REMEMBER_MIN_SIMILARITY = 0.55
-REMEMBER_STOPWORDS = {
-    "the", "and", "for", "that", "this", "with", "what", "when", "where", "which", "who", "why", "how",
-    "did", "does", "was", "were", "are", "you", "your", "our", "about", "from", "into", "have", "had",
-    "has", "can", "could", "would", "should", "will", "there", "their", "they", "them", "then", "than",
-    "been", "being", "its", "it's", "not", "but", "all", "any", "some", "just", "like", "also", "said",
-    "say", "tell", "me", "we", "us", "i", "my", "remember", "recall", "talked", "spoke", "discussed",
-}
-
-
-def remember_fulltext_query(query: str) -> str:
-    tokens = [token.lower() for token in re.findall(r"[A-Za-z0-9_][A-Za-z0-9_.-]{2,}", query)]
-    tokens = [token.strip(".-") for token in tokens if token.lower() not in REMEMBER_STOPWORDS]
-    unique = list(dict.fromkeys(token for token in tokens if len(token) >= 3))[:12]
-    return "|".join(unique)
 
 
 def _cosine(left: list[float], right: list[float]) -> float:
@@ -6981,156 +7245,59 @@ def claude_code_exchange_role(exchange: dict[str, Any]) -> str:
     return "recap" if kind == "summary" else "report" if kind == "report" else "exchange"
 
 
-# A ContextOS orchestrator gets each worker's turn as a report; the worker's own session
-# holds the same turn in full. Recall keeps the worker's exchange and drops the report.
-REPORT_WORKER_RE = re.compile(r"^Report from worker “(.+?)”")
-REPORT_DUPLICATE_BEFORE_SECONDS = 30 * 60
-REPORT_DUPLICATE_AFTER_SECONDS = 5 * 60
-
-
-def _parse_timestamp(value: str) -> datetime | None:
-    try:
-        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
-def remember_group_facts(graph, stable_keys: list[str]) -> dict[str, dict[str, Any]]:
-    """Role, label, session title and times of the moments a recall is ranking (one query)."""
+def remember_moment_facts(graph, stable_keys: list[str]) -> dict[str, dict[str, Any]]:
+    """The memories a recall is ranking, whole: text, origin, times and net rating (one query)."""
     keys = [key for key in dict.fromkeys(stable_keys) if key]
     if not keys:
         return {}
-    try:
-        rows = result_rows(graph.query(
-            """
-            UNWIND $keys AS key
-            MATCH (node:MemoryNode {stable_key: key})
-            RETURN node.stable_key, coalesce(node.session_role, ''), coalesce(node.label, ''),
-                   coalesce(node.memory_metadata, '{}'), substring(coalesce(node.detail_content, ''), 0, 200)
-            """,
-            params={"keys": keys},
-        ))
-    except Exception:
-        return {}
+    rows = result_rows(graph.query(
+        """
+        UNWIND $keys AS key
+        MATCH (node:MemoryNode {stable_key: key})
+        RETURN node.stable_key, node.kind, coalesce(node.label, ''), coalesce(node.detail_content, ''),
+               coalesce(node.memory_metadata, '{}'), coalesce(node.source_kind, ''), coalesce(node.created_at, ''),
+               coalesce(node.updated_at, ''), coalesce(node.feedback_score, 0.0), coalesce(node.expired_at, '')
+        """,
+        params={"keys": keys},
+    ))
     facts: dict[str, dict[str, Any]] = {}
     for row in rows:
-        metadata = item_memory_metadata({"memory_metadata": str(row[3] or "{}")})
+        metadata = item_memory_metadata({"memory_metadata": str(row[4] or "{}")})
         facts[str(row[0] or "")] = {
-            "role": str(row[1] or metadata.get("role") or ""),
-            "label": str(row[2] or ""),
-            "text_head": str(row[4] or "")[:200],
-            "session_title": str(metadata.get("session_title") or ""),
-            "started": str(metadata.get("started") or ""),
-            "ended": str(metadata.get("ended") or ""),
+            "kind": str(row[1] or ""), "title": str(row[2] or ""), "text": str(row[3] or ""), "metadata": metadata,
+            "source": str(metadata.get("source") or row[5] or ""), "created_at": str(row[6] or ""),
+            "updated_at": str(row[7] or ""), "rating": float(row[8] or 0.0), "expired": bool(str(row[9] or "")),
         }
     return facts
 
 
-def report_duplicates_worker_exchange(report: dict[str, Any], candidates: list[dict[str, Any]]) -> bool:
-    """Whether ``report`` (a worker's turn as its orchestrator saw it) has the worker's own
-    exchange for that turn among ``candidates``: same worker title, ended just before it."""
-    match = REPORT_WORKER_RE.match(report.get("text_head") or "") or REPORT_WORKER_RE.match(report.get("label") or "")
-    reported_at = _parse_timestamp(report.get("started") or "")
-    if not match or reported_at is None:
-        return False
-    worker_title = f"ContextOS · {match.group(1).strip()}"
-    for candidate in candidates:
-        if candidate.get("role") == "report" or candidate.get("session_title") != worker_title:
-            continue
-        ended = _parse_timestamp(candidate.get("ended") or candidate.get("started") or "")
-        if ended is None:
-            continue
-        gap = (reported_at - ended).total_seconds()
-        if -REPORT_DUPLICATE_AFTER_SECONDS <= gap <= REPORT_DUPLICATE_BEFORE_SECONDS:
-            return True
-    return False
-
-
-# Ratings nudge recall, never decide it: each net useful rating adds 0.05 (up to 0.1),
-# each net not-useful one takes 0.05 (down to -0.15). Scores run from about 0.6 to 3.
-REMEMBER_FEEDBACK_STEP = 0.05
-REMEMBER_FEEDBACK_MAX_BOOST = 0.1
-REMEMBER_FEEDBACK_MAX_PENALTY = 0.15
-
-
-def remember_feedback_adjustment(feedback_score: float) -> float:
-    adjustment = REMEMBER_FEEDBACK_STEP * float(feedback_score or 0.0)
-    return max(-REMEMBER_FEEDBACK_MAX_PENALTY, min(REMEMBER_FEEDBACK_MAX_BOOST, adjustment))
-
-
-def remember_feedback_scores(graph, stable_keys: list[str]) -> dict[str, float]:
-    """Net feedback (useful minus not-useful) of the moments a recall is about to rank."""
-    keys = [key for key in dict.fromkeys(stable_keys) if key]
-    if not keys:
-        return {}
-    try:
-        rows = result_rows(graph.query(
-            """
-            UNWIND $keys AS key
-            MATCH (node:MemoryNode {stable_key: key})
-            WHERE node.feedback_score IS NOT NULL
-            RETURN node.stable_key, node.feedback_score
-            """,
-            params={"keys": keys},
-        ))
-    except Exception:
-        return {}
-    scores: dict[str, float] = {}
-    for row in rows:
-        try:
-            scores[str(row[0] or "")] = float(row[1] or 0.0)
-        except (TypeError, ValueError):
-            continue
-    return scores
-
-
-def build_remember_payload(
+def remember_candidates(
     graph,
     *,
-    tool,
-    workspace: dict[str, Any],
-    config: dict[str, Any],
     query: str,
-    limit: int = 6,
-    project: str = "",
-    exclude_session: str = "",
-    min_similarity: float | None = None,
-) -> dict[str, Any]:
-    """Recall what was said or seen, by meaning, grouped into whole moments.
-
-    Built for "do you remember…" questions and automatic context: passages and
-    other memories are found by vector similarity (with a floor, so unrelated
-    questions recall nothing) and by keywords; passages are grouped under the
-    exchange they came from; a cross-encoder reorders the groups but never
-    vetoes them (it underrates paraphrased questions such as "what did we decide").
-    """
-    started = time.perf_counter()
-    query = str(query or "").strip()
-    if not query:
-        fail("remember needs a query", 2)
-    floor = float(min_similarity if min_similarity is not None else config.get("remember_min_similarity", REMEMBER_MIN_SIMILARITY))
-    limit = max(1, min(int(limit or 6), 20))
-    timings: dict[str, float] = {}
+    config: dict[str, Any],
+    floor: float,
+    exclude_session: str,
+    timings: dict[str, float],
+) -> dict[str, dict[str, Any]]:
+    """Memories that may answer ``query``: by meaning (with a floor, so unrelated questions find
+    nothing) and by keyword. Notes are searched on their own: in one index with the far more
+    numerous conversation passages they would often not make the nearest hundred at all."""
     hits: dict[str, dict[str, Any]] = {}
     fields = """node.stable_key, node.kind, node.label, node.summary, node.detail_content,
                 coalesce(node.parent_stable_key, ''), coalesce(node.session_stable_key, ''),
-                coalesce(node.memory_metadata, ''), coalesce(node.created_at, ''), coalesce(node.expired_at, '')"""
+                coalesce(node.expired_at, '')"""
 
     def take(row: list[Any], similarity: float, reason: str) -> None:
-        key = str(row[0] or "")
-        if not key or str(row[9] or ""):
+        key, kind = str(row[0] or ""), str(row[1] or "")
+        if not key or str(row[7] or "") or kind == "timeline":   # a session's index only lists its moments
             return
         if exclude_session and str(row[6] or "") == exclude_session:
             return
-        hit = hits.get(key)
-        if hit is None:
-            hits[key] = hit = {
-                "stable_key": key, "kind": str(row[1] or ""), "label": str(row[2] or ""),
-                "summary": str(row[3] or ""), "text": str(row[4] or ""), "parent": str(row[5] or ""),
-                "session": str(row[6] or ""), "metadata": row[7], "created_at": str(row[8] or ""),
-                "similarity": similarity, "reasons": [],
-            }
+        hit = hits.setdefault(key, {
+            "stable_key": key, "kind": kind, "text": str(row[4] or "") or str(row[3] or ""), "parent": str(row[5] or ""),
+            "session": str(row[6] or ""), "similarity": similarity, "reasons": [],
+        })
         hit["similarity"] = max(hit["similarity"], similarity)
         if reason not in hit["reasons"]:
             hit["reasons"].append(reason)
@@ -7140,21 +7307,31 @@ def build_remember_payload(
     if available and graph_has_vectors(graph):
         clock = time.perf_counter()
         query_vector = embed_texts_with_provider([query], config)[0]
+        literal = vec_literal(query_vector)
         rows = result_rows(graph.query(
             f"""
-            CALL db.idx.vector.queryNodes('SemanticItem', 'embedding', $k, {vec_literal(query_vector)})
+            CALL db.idx.vector.queryNodes('SemanticItem', 'embedding', 100, {literal})
             YIELD node, score
             RETURN {fields}, score
             """,
-            params={"k": max(40, limit * 8)},
+        ))
+        rows += result_rows(graph.query(
+            f"""
+            MATCH (node:SemanticItem)
+            WHERE node.kind IN $kinds AND node.embedding IS NOT NULL AND coalesce(node.expired_at, '') = ''
+            WITH node, vec.cosineDistance(node.embedding, {literal}) AS score
+            ORDER BY score LIMIT 24
+            RETURN {fields}, score
+            """,
+            params={"kinds": list(recall_ranking.NOTE_KINDS)},
         ))
         for row in rows:
-            similarity = max(0.0, 1.0 - float(row[10]))
+            similarity = max(0.0, 1.0 - float(row[8]))
             if similarity >= floor:
                 take(row, similarity, "meaning")
         timings["vector_s"] = round(time.perf_counter() - clock, 3)
 
-    fulltext = remember_fulltext_query(query)
+    fulltext = recall_ranking.fulltext_query(query)
     if fulltext:
         clock = time.perf_counter()
         try:
@@ -7162,94 +7339,143 @@ def build_remember_payload(
                 f"""
                 CALL db.idx.fulltext.queryNodes('SemanticItem', $q)
                 YIELD node, score
+                WITH node, score ORDER BY score DESC LIMIT 40
                 RETURN {fields}, node.embedding
-                LIMIT $k
                 """,
-                params={"q": fulltext, "k": max(30, limit * 6)},
+                params={"q": fulltext},
             ))
         except Exception:
             rows = []
         for row in rows:
-            vector = row[10]
+            vector = row[8]
             similarity = _cosine(query_vector, list(vector)) if query_vector and vector else floor
             if similarity >= floor - 0.05:  # a keyword match earns a little slack, not a free pass
                 take(row, similarity, "words")
         timings["lexical_s"] = round(time.perf_counter() - clock, 3)
+    return hits
+
+
+def build_remember_payload(
+    graph,
+    *,
+    tool,
+    workspace: dict[str, Any],
+    config: dict[str, Any],
+    query: str,
+    limit: int = 5,
+    project: str = "",
+    exclude_session: str = "",
+    exclude_keys: list[str] | tuple[str, ...] = (),
+    caller: dict[str, str] | None = None,
+    min_similarity: float | None = None,
+    min_usefulness: float | None = None,
+) -> dict[str, Any]:
+    """Recall what was said, decided or learned before, by meaning, as whole moments.
+
+    Built for "do you remember…" questions and automatic context. Candidates come from
+    vector similarity and keywords; passages are grouped under the exchange they came
+    from; ``recall`` then estimates how useful each would be to this caller (``caller``:
+    its ``area`` and ``project``) and keeps the few above ``min_usefulness``.
+    ``exclude_keys`` are memories the caller has already been shown.
+    """
+    started = time.perf_counter()
+    asked = str(query or "").strip()
+    if not asked:
+        fail("remember needs a query", 2)
+    query = recall_ranking.clean_query(asked)
+    floor = float(min_similarity if min_similarity is not None else config.get("remember_min_similarity", REMEMBER_MIN_SIMILARITY))
+    useful_floor = float(min_usefulness if min_usefulness is not None else config.get("remember_min_usefulness", recall_ranking.SEARCH_FLOOR))
+    limit = max(1, min(int(limit or 5), 20))
+    timings: dict[str, float] = {}
+    hits = remember_candidates(graph, query=query, config=config, floor=floor, exclude_session=exclude_session, timings=timings)
 
     # Group passages under their exchange; everything else stands alone.
     groups: dict[str, dict[str, Any]] = {}
+    skip = {str(key) for key in exclude_keys or ()}
     for hit in hits.values():
         unit = hit["parent"] if hit["kind"] == "passage" and hit["parent"] else hit["stable_key"]
-        group = groups.setdefault(unit, {"stable_key": unit, "hits": [], "similarity": 0.0})
+        if unit in skip:
+            continue
+        group = groups.setdefault(unit, {"stable_key": unit, "session": hit["session"], "hits": [], "similarity": 0.0})
         group["hits"].append(hit)
         group["similarity"] = max(group["similarity"], hit["similarity"])
-    ranked = sorted(groups.values(), key=lambda group: -group["similarity"])[: limit * 2]
-
-    for group in ranked:
+    # Only the likelier ones are read in full.
+    likely = sorted(groups.values(), key=lambda group: -group["similarity"])
+    notes = [group for group in likely if group["hits"][0]["kind"] in recall_ranking.NOTE_KINDS][:30]
+    others = [group for group in likely if group["hits"][0]["kind"] not in recall_ranking.NOTE_KINDS][:30]
+    facts = remember_moment_facts(graph, [group["stable_key"] for group in notes + others])
+    candidates = []
+    for group in notes + others:
+        fact = facts.get(group["stable_key"])
+        if not fact or fact["expired"] or (project and str(fact["metadata"].get("project") or "") != project):
+            continue
         group["hits"].sort(key=lambda hit: -hit["similarity"])
-        passages = [hit for hit in group["hits"] if hit["kind"] == "passage"][:2]
-        group["evidence"] = passages or group["hits"][:1]
+        group["note"] = fact["kind"] in recall_ranking.NOTE_KINDS
+        group["passages"] = [hit["text"] for hit in group["hits"] if hit["kind"] == "passage"][:2] or [fact["text"]]
+        group["covered"] = recall_ranking.coverage(query, f"{fact['title']} {fact['text']}")
+        candidates.append(group)
+    candidates = recall_ranking.shortlist(candidates)
 
     clock = time.perf_counter()
     reranked = False
-    if ranked:
-        rerank_ok, _ = reranker_provider_available(config)
-        if rerank_ok:
-            reranker = reranker_config(config)
-            model = load_reranker_for(reranker)
-            pairs = [(query, "\n\n".join(hit["text"] or hit["summary"] for hit in group["evidence"])[:2000]) for group in ranked]
-            scores = model.predict(pairs, batch_size=max(1, int(reranker.get("batch_size", 8))), show_progress_bar=False)
-            for group, score in zip(ranked, scores):
-                group["rerank"] = float(score)
-            reranked = True
+    if candidates and reranker_provider_available(config)[0]:
+        reranker = reranker_config(config)
+        model = load_reranker_for(reranker)
+        pairs = [(query, (facts[group["stable_key"]]["title"] + "\n" + "\n\n".join(group["passages"]))[:recall_ranking.RERANK_CHARS])
+                 for group in candidates]
+        scores = model.predict(pairs, batch_size=max(1, int(reranker.get("batch_size", 8))), show_progress_bar=False)
+        for group, score, logit in zip(candidates, scores, recall_ranking.relevance_logits(scores, str(reranker.get("model") or ""))):
+            group["rerank"], group["relevance"] = float(score), logit
+        reranked = True
     timings["rerank_s"] = round(time.perf_counter() - clock, 3)
-    facts = remember_group_facts(graph, [group["stable_key"] for group in ranked])
-    reports = [group for group in ranked if facts.get(group["stable_key"], {}).get("role") == "report"]
-    if reports:
-        candidates = [facts[group["stable_key"]] for group in ranked if group["stable_key"] in facts]
-        duplicates = {group["stable_key"] for group in reports if report_duplicates_worker_exchange(facts[group["stable_key"]], candidates)}
-        ranked = [group for group in ranked if group["stable_key"] not in duplicates]
-    feedback_scores = remember_feedback_scores(graph, [group["stable_key"] for group in ranked])
-    for group in ranked:
-        group["score"] = group["similarity"] + 0.25 * float(group.get("rerank") or 0.0) + (
-            0.02 * (len(group["hits"]) - 1)
-        ) + (0.03 if any("words" in hit["reasons"] for hit in group["hits"]) else 0.0)
-        group["score"] += remember_feedback_adjustment(feedback_scores.get(group["stable_key"], 0.0))
-    ranked.sort(key=lambda group: -group["score"])
-    ranked = ranked[:limit]
 
+    for group in candidates:
+        fact = facts[group["stable_key"]]
+        metadata = fact["metadata"]
+        group["when"] = str(metadata.get("ended") or metadata.get("started") or fact["updated_at"] or fact["created_at"])
+        group["usefulness"] = recall_ranking.usefulness(
+            note=group["note"],
+            similarity=group["similarity"],
+            relevance=group.get("relevance", recall_ranking.logit_from_similarity(group["similarity"])),
+            covered=group["covered"],
+            days=recall_ranking.age_days(group["when"]),
+            same=recall_ranking.same_project(metadata, caller or {}),
+            rating=fact["rating"],
+        )
+        group["excerpt"] = (recall_ranking.clip(fact["text"], recall_ranking.NOTE_EXCERPT) if group["note"]
+                            else recall_ranking.conversation_excerpt(fact["text"], group["passages"]))
     results = []
-    for group in ranked:
-        node = lookup_node_by_stable_key(graph, group["stable_key"]) or {}
-        metadata = normalize_memory_metadata(node.get("metadata") or {})
-        kind = str(node.get("kind") or group["hits"][0]["kind"])
-        if project and str(metadata.get("project") or "") != project:
-            continue
-        when = str(metadata.get("started") or node.get("created_at") or group["hits"][0]["created_at"] or "")
+    for group in recall_ranking.select(candidates, limit=limit, floor=useful_floor):
+        fact = facts[group["stable_key"]]
+        metadata = fact["metadata"]
         results.append({
             "stable_key": group["stable_key"],
-            "kind": kind,
-            "title": str(node.get("label") or group["hits"][0]["label"]),
-            "when": when,
-            "source": str(metadata.get("source") or node.get("source_kind") or ""),
+            "kind": fact["kind"],
+            "title": fact["title"],
+            "when": group["when"],
+            "source": fact["source"],
             "project": str(metadata.get("project") or ""),
+            **({"area": str(metadata["area"])} if metadata.get("area") else {}),
             "session_title": str(metadata.get("session_title") or ""),
             "session_id": str(metadata.get("session_id") or ""),
-            **({"role": facts[group["stable_key"]]["role"]} if facts.get(group["stable_key"], {}).get("role") in {"report", "recap"} else {}),
-            "files": list(metadata.get("files") or [])[:12],
-            "score": round(group["score"], 4),
+            **({"role": metadata["role"]} if metadata.get("role") in {"report", "recap"} else {}),
+            "files": [] if group["note"] else list(metadata.get("files") or [])[:12],
+            "usefulness": round(group["usefulness"], 3),
+            "score": round(group["usefulness"], 4),
             "similarity": round(group["similarity"], 4),
-            "rerank": round(float(group.get("rerank") or 0.0), 4),
-            "passages": [hit["text"] or hit["summary"] for hit in group["evidence"]],
+            **({"rerank": round(group["rerank"], 4)} if "rerank" in group else {}),
+            "confident": group["usefulness"] >= recall_ranking.UNASKED_FLOOR,
+            "passages": [group["excerpt"]],
             "matched": sorted({reason for hit in group["hits"] for reason in hit["reasons"]}),
         })
     return {
-        "query": query,
+        "query": asked,
         "workspace": tool.workspace_payload(workspace),
         "results": results,
         "considered": len(hits),
         "reranked": reranked,
         "min_similarity": floor,
+        "min_usefulness": useful_floor,
         "timings": {**timings, "total_s": round(time.perf_counter() - started, 3)},
     }
 
@@ -7263,13 +7489,17 @@ def cmd_remember(args: argparse.Namespace) -> None:
         workspace=workspace,
         config=config,
         query=str(getattr(args, "query", "") or ""),
-        limit=int(getattr(args, "limit", 6) or 6),
+        limit=int(getattr(args, "limit", 5) or 5),
         project=str(getattr(args, "project", "") or ""),
         exclude_session=str(getattr(args, "exclude_session", "") or ""),
+        caller=usage_events.caller_origin(),
         min_similarity=getattr(args, "min_similarity", None),
+        min_usefulness=getattr(args, "min_usefulness", None),
     )
-    log_recall(payload, surface="cli", request={"exclude_session": str(getattr(args, "exclude_session", "") or "")}, took_s=time.perf_counter() - started)
-    print(json.dumps(payload, indent=2))
+    as_json = str(getattr(args, "format", "text") or "text") == "json"
+    log_recall(payload, surface="cli", request={"exclude_session": str(getattr(args, "exclude_session", "") or "")},
+               took_s=time.perf_counter() - started, as_json=as_json)
+    print(json.dumps(payload, indent=2) if as_json else recall_ranking.render_text(payload))
 
 
 def normalized_session_event_content(event: dict[str, Any]) -> str:
@@ -7616,7 +7846,10 @@ def create_graph_note_payload(
     namespaces: list[str] | tuple[str, ...] | str | None = None,
     entity_scopes: Any = None,
     metadata: Any = None,
+    written_in: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Write one note. ``written_in`` is where its author was working (``area``, ``project``):
+    recall prefers memories of the same work."""
     created_at = utc_now_iso()
     stable_key = f"graph-note:{hashlib.sha1(f'{title}|{created_at}|{time.time_ns()}'.encode('utf-8')).hexdigest()[:32]}"
     note_id = next_entity_id(graph, count=2)  # the note and its source episode
@@ -7633,6 +7866,10 @@ def create_graph_note_payload(
     normalized_metadata = memory_metadata_with_namespaces_and_entity_scopes(metadata, namespaces, entity_scopes)
     if repository_root_path:
         normalized_metadata.setdefault("worktree", str(Path(repository_root_path).expanduser().resolve(strict=False)))
+        normalized_metadata.setdefault("project", Path(repository_stable_key or repository_root_path).name)
+    for field in ("area", "project"):
+        if (written_in or {}).get(field):
+            normalized_metadata.setdefault(field, str(written_in[field]))
 
     create_memory_node(
         graph,
@@ -9068,6 +9305,11 @@ def memory_search_text(
     normalized_tags = normalize_tag_filters(tags)
     normalized_metadata = normalize_memory_metadata(metadata)
     tag_text = " ".join([*normalized_tags, *(f"tag:{tag}" for tag in normalized_tags)])
+    if kind in {"timeline", "timeline_event", "passage"} and str(normalized_metadata.get("source") or "") in claude_code_sessions.SOURCE_LABELS:
+        # An imported conversation's title and text are indexed in their own fields; repeating
+        # them here, with every file path three times, was half of the text the database held.
+        files = " ".join(dict.fromkeys(Path(str(path)).name for path in normalized_metadata.get("files") or []))
+        return " ".join(part for part in (tag_text, str(normalized_metadata.get("session_title") or ""), files) if part)
     return "\n".join(
         part.strip()
         for part in (kind.replace("_", " "), label, summary, detail_content, tag_text, metadata_search_tokens(normalized_metadata))
@@ -10575,7 +10817,14 @@ def record_feedback_items(
     return {"ok": bool(rated), "rated": rated, "missing": missing}
 
 
-def log_recall(payload: dict[str, Any], *, surface: str, request: dict[str, Any] | None = None, took_s: float | None = None) -> None:
+def log_recall(
+    payload: dict[str, Any],
+    *,
+    surface: str,
+    request: dict[str, Any] | None = None,
+    took_s: float | None = None,
+    as_json: bool = True,
+) -> None:
     """Stamp a recall reply with its ``recall_id`` and log what it served (never raises).
 
     ``request`` carries the caller (client, session, thread, role, area) when a client
@@ -10586,7 +10835,7 @@ def log_recall(payload: dict[str, Any], *, surface: str, request: dict[str, Any]
         caller = usage_events.caller_from_request(request, include_environment=surface == "cli")
         if not (request or {}).get("session") and (request or {}).get("exclude_session"):
             caller["session"] = str(request["exclude_session"])
-        reply_chars = len(json.dumps(payload, default=str))
+        reply_chars = len(json.dumps(payload, default=str) if as_json else recall_ranking.render_text(payload))
         usage_events.record_recall(payload, surface=surface, caller=caller, reply_chars=reply_chars, took_s=took_s)
     except Exception:
         return
@@ -12795,11 +13044,25 @@ def build_context_payload(
     )
 
 
+def session_transcript_path(graph, item: dict[str, Any]) -> str:
+    """The transcript a conversation memory came from, while it is still on disk. Memory keeps
+    what was asked and answered; the transcript has every step in between."""
+    if str(item.get("kind") or "") not in {"timeline", "timeline_event", "passage"}:
+        return ""
+    metadata = item_memory_metadata(item)
+    if not metadata.get("transcript") and metadata.get("session_id"):
+        session_key = claude_code_sessions.session_stable_key(str(metadata["session_id"]), str(metadata.get("source") or "claude-code"))
+        metadata = item_memory_metadata(lookup_node_by_stable_key(graph, session_key))
+    path = str(metadata.get("transcript") or "")
+    return path if path and Path(path).is_file() else ""
+
+
 def build_item_payload(graph, *, tool, workspace: dict[str, Any], stable_key: str) -> dict[str, Any]:
-    return {
-        "workspace": tool.workspace_payload(workspace),
-        "item": fetch_item(graph, stable_key),
-    }
+    item = fetch_item(graph, stable_key)
+    transcript = session_transcript_path(graph, item)
+    if transcript:
+        item["transcript"] = transcript
+    return {"workspace": tool.workspace_payload(workspace), "item": item}
 
 
 def build_neighbors_payload(
@@ -17806,6 +18069,7 @@ def cmd_create_note(args: argparse.Namespace) -> None:
         namespaces=list(getattr(args, "namespace", None) or []),
         entity_scopes=entity_scopes_from_args(args),
         metadata=list(getattr(args, "metadata", None) or []),
+        written_in=usage_events.caller_origin(),
     )
     stable_key = payload_item_stable_key(payload)
     if stable_key:
@@ -17971,6 +18235,9 @@ BACKUP_EDGE_MAPPED_PROPERTIES = {
 }
 
 
+BACKUP_PAGE_ITEMS = 1000
+
+
 def backup_extra_properties(raw: Any, *, edge: bool = False) -> dict[str, Any]:
     excluded = BACKUP_EDGE_MAPPED_PROPERTIES if edge else BACKUP_NODE_MAPPED_PROPERTIES
     return {str(key): value for key, value in dict(raw or {}).items() if key not in excluded}
@@ -18015,123 +18282,121 @@ def _export_memory_payload(
     include_operational: bool = False,
     limit: int = 0,
 ) -> dict[str, Any]:
+    # Read in pages: one reply holding the whole graph made the server three times its size, and
+    # that memory rarely went back to the system.
     max_items = max(0, int(limit or 0))
-    item_query = """
+    order_query = """
         MATCH (node:MemoryNode)
         WHERE $include_operational OR node.kind IN $semantic_kinds
-        RETURN
-          node.entity_id,
-          node.stable_key,
-          node.kind,
-          node.label,
-          node.summary,
-          node.detail_content,
-          node.source_kind,
-          coalesce(node.confidence, 1.0),
-          node.created_at,
-          node.updated_at,
-          coalesce(node.expired_at, ''),
-          coalesce(node.expiration_reason, ''),
-          coalesce(node.pinned_at, ''),
-          coalesce(node.pin_label, ''),
-          coalesce(node.pin_reason, ''),
-          coalesce(node.memory_tags, ''),
-          coalesce(node.memory_metadata, '{}'),
-          properties(node)
+        RETURN id(node)
         ORDER BY node.updated_at DESC, node.entity_id DESC
     """
-    params = {
+    params: dict[str, Any] = {
         "include_operational": bool(include_operational),
         "semantic_kinds": sorted(SEARCHABLE_KINDS),
     }
     if max_items > 0:
-        item_query += "\n        LIMIT $limit"
+        order_query += "\n        LIMIT $limit"
         params["limit"] = max_items
-    rows = result_rows(graph.query(item_query, params=params))
-    items = [
-        {
-            "entity_id": int(row[0]),
-            "stable_key": str(row[1] or ""),
-            "kind": str(row[2] or ""),
-            "title": str(row[3] or ""),
-            "summary": str(row[4] or ""),
-            "content": str(row[5] or ""),
-            "source_kind": str(row[6] or ""),
-            "confidence": 1.0 if row[7] is None else float(row[7]),
-            "created_at": str(row[8] or ""),
-            "updated_at": str(row[9] or ""),
-            "expired_at": str(row[10] or ""),
-            "expiration_reason": str(row[11] or ""),
-            "pinned_at": str(row[12] or ""),
-            "pin_label": str(row[13] or ""),
-            "pin_reason": str(row[14] or ""),
-            "tags": item_memory_tags({"memory_tags": str(row[15] or "")}),
-            "metadata": item_memory_metadata({"memory_metadata": str(row[16] or "{}")}),
-            "properties": backup_extra_properties(row[17]) if len(row) > 17 else {},
-        }
-        for row in rows
-    ]
-    stable_keys = [item["stable_key"] for item in items if item.get("stable_key")]
+    node_ids = [int(row[0]) for row in result_rows(graph.query(order_query, params=params))]
+    items = []
+    for start in range(0, len(node_ids), BACKUP_PAGE_ITEMS):
+        page = node_ids[start:start + BACKUP_PAGE_ITEMS]
+        rows = result_rows(graph.query(
+            """
+            UNWIND $ids AS wanted
+            MATCH (node:MemoryNode)
+            WHERE id(node) = wanted
+            RETURN
+              id(node),
+              node.entity_id,
+              node.stable_key,
+              node.kind,
+              node.label,
+              node.summary,
+              node.detail_content,
+              node.source_kind,
+              coalesce(node.confidence, 1.0),
+              node.created_at,
+              node.updated_at,
+              coalesce(node.expired_at, ''),
+              coalesce(node.expiration_reason, ''),
+              coalesce(node.pinned_at, ''),
+              coalesce(node.pin_label, ''),
+              coalesce(node.pin_reason, ''),
+              coalesce(node.memory_tags, ''),
+              coalesce(node.memory_metadata, '{}'),
+              [name IN keys(node) WHERE NOT name IN $mapped | [name, node[name]]]
+            """,
+            params={"ids": page, "mapped": sorted(BACKUP_NODE_MAPPED_PROPERTIES)},
+        ))
+        by_id = {int(row[0]): row[1:] for row in rows}
+        for row in (by_id[node_id] for node_id in page if node_id in by_id):
+            items.append({
+                "entity_id": int(row[0]),
+                "stable_key": str(row[1] or ""),
+                "kind": str(row[2] or ""),
+                "title": str(row[3] or ""),
+                "summary": str(row[4] or ""),
+                "content": str(row[5] or ""),
+                "source_kind": str(row[6] or ""),
+                "confidence": 1.0 if row[7] is None else float(row[7]),
+                "created_at": str(row[8] or ""),
+                "updated_at": str(row[9] or ""),
+                "expired_at": str(row[10] or ""),
+                "expiration_reason": str(row[11] or ""),
+                "pinned_at": str(row[12] or ""),
+                "pin_label": str(row[13] or ""),
+                "pin_reason": str(row[14] or ""),
+                "tags": item_memory_tags({"memory_tags": str(row[15] or "")}),
+                "metadata": item_memory_metadata({"memory_metadata": str(row[16] or "{}")}),
+                "properties": backup_extra_properties(row[17]),
+            })
+    exported = {item["stable_key"] for item in items if item.get("stable_key")}
     fact_edges: list[dict[str, Any]] = []
     structural_edges: list[dict[str, Any]] = []
-    if stable_keys:
-        fact_rows = result_rows(graph.query(
+    for start in range(0, len(node_ids), BACKUP_PAGE_ITEMS):
+        rows = result_rows(graph.query(
             """
-            MATCH (source:MemoryNode)-[fact:FACT_EDGE]->(target:MemoryNode)
-            WHERE source.stable_key IN $stable_keys AND target.stable_key IN $stable_keys
-            RETURN
-              source.stable_key,
-              target.stable_key,
-              fact.relation,
-              fact.predicate,
-              fact.fact_text,
-              fact.valid_at,
-              fact.invalid_at,
-              fact.expired_at,
-              coalesce(fact.fact_rating, 0.5),
-              fact.updated_at,
-              properties(fact)
-            ORDER BY fact.updated_at DESC
-            """,
-            params={"stable_keys": stable_keys},
-        ))
-        fact_edges = [
-            {
-                "from": str(row[0] or ""),
-                "to": str(row[1] or ""),
-                "relation": str(row[2] or ""),
-                "predicate": str(row[3] or ""),
-                "fact_text": str(row[4] or ""),
-                "valid_at": str(row[5] or ""),
-                "invalid_at": str(row[6] or ""),
-                "expired_at": str(row[7] or ""),
-                "fact_rating": fact_rating_for_read(row[8]),
-                "updated_at": str(row[9] or ""),
-                "properties": backup_extra_properties(row[10], edge=True) if len(row) > 10 else {},
-            }
-            for row in fact_rows
-        ]
-        structural_rows = result_rows(graph.query(
-            """
+            UNWIND $ids AS wanted
             MATCH (source:MemoryNode)-[edge]->(target:MemoryNode)
-            WHERE type(edge) IN $edge_types
-              AND source.stable_key IN $stable_keys
-              AND target.stable_key IN $stable_keys
-            RETURN source.stable_key, target.stable_key, coalesce(edge.relation, toLower(type(edge))), edge.updated_at, properties(edge)
-            ORDER BY edge.updated_at DESC
+            WHERE id(source) = wanted AND (type(edge) = 'FACT_EDGE' OR type(edge) IN $edge_types)
+            RETURN source.stable_key, target.stable_key, type(edge), edge.relation, edge.updated_at,
+                   edge.predicate, edge.fact_text, edge.valid_at, edge.invalid_at, edge.expired_at, edge.fact_rating,
+                   [name IN keys(edge) WHERE NOT name IN $mapped | [name, edge[name]]]
             """,
-            params={"stable_keys": stable_keys, "edge_types": list(STRUCTURAL_EDGE_TYPES)},
+            params={"ids": node_ids[start:start + BACKUP_PAGE_ITEMS], "edge_types": list(STRUCTURAL_EDGE_TYPES),
+                    "mapped": sorted(BACKUP_EDGE_MAPPED_PROPERTIES)},
         ))
-        structural_edges = [
-            {
-                "from": str(row[0] or ""),
-                "to": str(row[1] or ""),
-                "relation": str(row[2] or ""),
-                "updated_at": str(row[3] or ""),
-                "properties": backup_extra_properties(row[4], edge=True) if len(row) > 4 else {},
-            }
-            for row in structural_rows
-        ]
+        for row in rows:
+            source, target, edge_type = str(row[0] or ""), str(row[1] or ""), str(row[2] or "")
+            if source not in exported or target not in exported:
+                continue
+            properties = backup_extra_properties(row[11], edge=True)
+            if edge_type == "FACT_EDGE":
+                fact_edges.append({
+                    "from": source,
+                    "to": target,
+                    "relation": str(row[3] or ""),
+                    "predicate": str(row[5] or ""),
+                    "fact_text": str(row[6] or ""),
+                    "valid_at": str(row[7] or ""),
+                    "invalid_at": str(row[8] or ""),
+                    "expired_at": str(row[9] or ""),
+                    "fact_rating": fact_rating_for_read(0.5 if row[10] is None else row[10]),
+                    "updated_at": str(row[4] or ""),
+                    "properties": properties,
+                })
+            else:
+                structural_edges.append({
+                    "from": source,
+                    "to": target,
+                    "relation": edge_type.lower() if row[3] is None else str(row[3]),
+                    "updated_at": str(row[4] or ""),
+                    "properties": properties,
+                })
+    fact_edges.sort(key=lambda edge: edge["updated_at"], reverse=True)
+    structural_edges.sort(key=lambda edge: edge["updated_at"], reverse=True)
     return {
         "schema_version": 1,
         "exported_at": utc_now_iso(),
@@ -18272,6 +18537,18 @@ def semantic_backup_item_count(graph) -> int:
         return 1
 
 
+def release_free_memory() -> None:
+    """Hand freed memory back to the system (glibc keeps it otherwise): a backup briefly holds the
+    whole memory as Python objects, in a worker that then runs for days."""
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def maybe_auto_backup_after_write(graph, workspace: dict[str, Any], *, reason: str) -> dict[str, Any]:
     if not auto_backup_after_write_enabled():
         return {
@@ -18303,6 +18580,7 @@ def maybe_auto_backup_after_write(graph, workspace: dict[str, Any], *, reason: s
         receipt = backup_storage.write_backup_snapshot(
             payload, app_support=APP_SUPPORT_DIR_DEFAULT, output=output, origin=backup_retention.AUTOMATIC_ORIGIN,
         )
+        del payload   # as large as memory itself: not next to the copy the check below reads
         summary = restore_input_summary_or_error(str(output), include_operational=True)
         valid = bool(summary.get("valid"))
         mirror = backup_storage.mirror_backup_to_icloud(output, app_support=APP_SUPPORT_DIR_DEFAULT) if valid else {"status": "not_attempted"}
@@ -18333,6 +18611,8 @@ def maybe_auto_backup_after_write(graph, workspace: dict[str, Any], *, reason: s
             "output": str(output),
             "error": str(exc),
         }
+    finally:
+        release_free_memory()
 
 
 def auto_backup_write_recovery(auto_backup: dict[str, Any]) -> dict[str, Any]:
@@ -20987,6 +21267,18 @@ def _id_repair_plans(graph) -> tuple[dict[str, Any], dict[str, Any]]:
     return plan, id_repair.build_edge_plan(id_repair.load_edge_state(graph), plan)
 
 
+def cmd_upgrade_memory(args: argparse.Namespace) -> None:
+    tool, workspace, config, graph = open_workspace_graph(args)
+    payload = build_upgrade_memory_payload(
+        graph, tool=tool, workspace=workspace, config=config,
+        apply=bool(getattr(args, "apply", False)), limit=max(0, int(getattr(args, "limit", 0) or 0)),
+        progress=lambda line: print(line, file=sys.stderr, flush=True),
+    )
+    print(json.dumps(payload, indent=2))
+    if payload.get("failed"):
+        raise SystemExit(1)
+
+
 def cmd_repair_ids(args: argparse.Namespace) -> None:
     """Plan (default) or apply the repair of nodes sharing an entity id, edges sharing an edge id,
     and structural edges written twice."""
@@ -21233,6 +21525,7 @@ def build_parser() -> argparse.ArgumentParser:
             import_session=cmd_import_session,
             remember=cmd_remember,
             repair_ids=cmd_repair_ids,
+            upgrade_memory=cmd_upgrade_memory,
             consolidate_session=cmd_consolidate_session,
             observe=cmd_observe,
             item=cmd_item,

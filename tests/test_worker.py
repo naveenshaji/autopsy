@@ -1,3 +1,4 @@
+import contextlib
 import json
 import importlib.util
 import os
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from autopsy_memory import cli
+from autopsy_memory import cli, usage
 
 sys.dont_write_bytecode = True
 
@@ -658,6 +659,7 @@ class AutopsyMLWorkerFalkorStrictnessTests(unittest.TestCase):
                 return response
 
         module = Module()
+        module.usage_events = usage
         worker.require_falkor_context = lambda *_args, **_kwargs: (Tool(), module, {"root_path": "/tmp/autopsy-test"}, None, None, {"module": module, "graph_name": "autopsy_test"})
         worker.run_falkor_operation = lambda _falkor, operation: operation(object())
         try:
@@ -1224,6 +1226,7 @@ class AutopsyMLWorkerFalkorStrictnessTests(unittest.TestCase):
                 max_events,
                 dry_run,
                 repository_root_path,
+                area="",
             ):
                 return {
                     "workspace": tool.workspace_payload(workspace),
@@ -1240,6 +1243,8 @@ class AutopsyMLWorkerFalkorStrictnessTests(unittest.TestCase):
                 raise AssertionError("dry-run import should not refresh activity")
 
         module = Module()
+        module.IMPORT_SAVE_INTERVAL_SECONDS = 30.0
+        module.coalesced_guard_saves = lambda graph, _interval=None: contextlib.nullcontext(graph)
         worker.require_falkor_context = lambda *_args, **_kwargs: (Tool(), module, {"root_path": "/tmp/autopsy-test"}, None, None, {"module": module, "graph_name": "autopsy_test"})
         worker.run_falkor_operation = lambda _falkor, operation: operation(object())
         try:
@@ -1291,6 +1296,7 @@ class AutopsyMLWorkerFalkorStrictnessTests(unittest.TestCase):
                 max_events,
                 dry_run,
                 repository_root_path,
+                area="",
             ):
                 calls.append(
                     {
@@ -1318,6 +1324,8 @@ class AutopsyMLWorkerFalkorStrictnessTests(unittest.TestCase):
                 return response
 
         module = Module()
+        module.IMPORT_SAVE_INTERVAL_SECONDS = 30.0
+        module.coalesced_guard_saves = lambda graph, _interval=None: contextlib.nullcontext(graph)
         worker.require_falkor_context = lambda *_args, **_kwargs: (Tool(), module, {"root_path": "/tmp/autopsy-test"}, None, None, {"module": module, "graph_name": "autopsy_test"})
         worker.run_falkor_operation = lambda _falkor, operation: operation(object())
         try:

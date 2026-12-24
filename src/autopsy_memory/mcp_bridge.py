@@ -894,12 +894,36 @@ CALLER_ENVIRONMENT = (
 )
 
 
+def caller_project() -> str:
+    """The project the agent works in: this server runs in its folder. Same answer as
+    autopsy_memory.usage.project_of (this bridge runs without the package)."""
+    explicit = str(os.environ.get("AUTOPSY_CLIENT_PROJECT") or "").strip()
+    if explicit:
+        return explicit
+    try:
+        here, home = Path.cwd(), Path.home()
+        for parent in (here, *here.parents):
+            if parent == home or parent == parent.parent:
+                break
+            marker = parent / ".git"
+            if marker.is_dir():
+                return parent.name
+            if marker.is_file():
+                target = marker.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+                main, inside, _rest = target.partition("/.git/worktrees/")
+                return Path(main).name if inside else parent.name
+        return "" if here in (home, Path(here.anchor)) else here.name
+    except OSError:
+        return ""
+
+
 def caller_request_fields() -> dict[str, str]:
     fields = {field: str(os.environ.get(name) or "").strip() for field, name in CALLER_ENVIRONMENT}
     if not fields["session"] and os.environ.get("CLAUDE_CODE_SESSION_ID"):
         fields["session"] = f"claude-session:{os.environ['CLAUDE_CODE_SESSION_ID'].strip()}"
     if not fields["thread"]:
         fields["thread"] = str(os.environ.get("CONTEXTOS_THREAD") or "").strip()
+    fields["caller_project"] = caller_project()
     fields["surface"] = "mcp"
     return {key: value for key, value in fields.items() if value}
 
@@ -1015,11 +1039,48 @@ def tool_consult(arguments: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def tool_item(arguments: dict[str, Any]) -> dict[str, Any]:
+def tool_remember(arguments: dict[str, Any]) -> Any:
+    fields = ("query", "limit", "project", "exclude_session", "exclude_keys", "min_similarity", "min_usefulness")
+    request = {key: arguments[key] for key in fields if key in arguments}
+    payload = worker_request("/memory/remember", request_payload(arguments, with_caller({**request, "format": "text"})))
+    text = payload.get("text")
+    return f"{text}\nrecall_id: {payload['recall_id']}" if text and payload.get("recall_id") else text or payload
+
+
+def tool_item(arguments: dict[str, Any]) -> Any:
     stable_key = str(arguments.get("stable_key") or "").strip()
     if not stable_key:
         raise BridgeError("stable_key is required")
-    return worker_request("/memory/graph/item", request_payload(arguments, with_caller({"stable_key": stable_key})))
+    payload = worker_request("/memory/graph/item", request_payload(arguments, with_caller({"stable_key": stable_key})))
+    return payload if arguments.get("verbose") else item_text(payload)
+
+
+def item_text(payload: dict[str, Any]) -> Any:
+    """One memory as an agent reads it. Replies that aren't a plain item (blocked, missing) stay whole."""
+    item = payload.get("item") if isinstance(payload, dict) else None
+    if not isinstance(item, dict) or not item.get("content"):
+        return payload
+    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    kind = {"timeline_event": "conversation", "timeline": "conversation", "memory_note": "note"}.get(
+        str(item.get("kind") or ""), str(item.get("kind") or "memory").replace("_", " "))
+    created = str(metadata.get("started") or item.get("createdAt") or item.get("created_at") or "")
+    head = [kind, str(metadata.get("session_title") or ""), str(metadata.get("project") or metadata.get("area") or ""), created[:16].replace("T", " ")]
+    lines = [str(item.get("title") or ""), " · ".join(part for part in head if part)]
+    expired = str(item.get("expiredAt") or item.get("expired_at") or "")
+    if expired:
+        lines.append(f"Expired {expired[:16]}: {item.get('expirationReason') or item.get('expiration_reason') or 'no reason given'}")
+    lines += ["", str(item["content"])]
+    files = metadata.get("files") or []
+    if files:
+        lines += ["", "Files: " + ", ".join(str(path) for path in files)]
+    for relation in item.get("relations") or []:
+        if isinstance(relation, dict):
+            target = relation.get("relatedStableKey") or relation.get("related_stable_key") or relation.get("stable_key") or ""
+            name = relation.get("relatedTitle") or relation.get("related_title") or relation.get("label") or ""
+            lines.append(f"{relation.get('direction') or ''} {relation.get('relation') or 'related to'}: {name} [{target}]".strip())
+    if item.get("transcript"):
+        lines += ["", f"Every step of it: {item['transcript']}"]
+    return "\n".join(lines)
 
 
 def tool_timeline(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1540,32 +1601,31 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "autopsy_memory_remember": {
         "description": (
-            "Recall what the user said, decided or worked on before, by meaning: past conversations "
-            "(Claude Code sessions, agent threads), passages and notes, grouped into moments with "
-            "when, project and files. Use it whenever the user refers to something earlier "
-            "(\"what we decided about…\", \"that file I was editing\", \"like last time\"). Returns "
-            "nothing when nothing relevant is remembered. Read a moment in full with autopsy_memory_item."
+            "Recall what earlier work learned, decided or was asked, by meaning: agents' notes first, then "
+            "past conversations. Use it before starting real work in a project, when something breaks that may "
+            "have broken before, and whenever the user refers to something earlier (\"what we decided about…\", "
+            "\"like last time\"). Name the thing, file or project in the query. Shows only what is likely to "
+            "help, so it can come back empty. Read one in full with autopsy_memory_item."
         ),
         "schema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "What to remember, in plain words."},
-                "limit": {"type": "integer", "default": 6},
-                "project": {"type": "string", "description": "Only moments from this project (folder name)."},
+                "limit": {"type": "integer", "default": 5},
+                "project": {"type": "string", "description": "Only memories of this project (folder name)."},
                 "exclude_session": {"type": "string", "description": "Skip this session's own memories (stable key)."},
             },
             "required": ["query"],
         },
-        "handler": lambda arguments: worker_request("/memory/remember", request_payload(arguments, with_caller({
-            key: arguments[key] for key in ("query", "limit", "project", "exclude_session", "min_similarity") if key in arguments
-        }))),
+        "handler": tool_remember,
     },
     "autopsy_memory_item": {
-        "description": "Fetch one Autopsy memory item by stable key.",
+        "description": "Read one memory in full by its key (shown in brackets).",
         "handler": tool_item,
         "schema": {
             "type": "object",
-            "properties": {**optional_workspace_properties(), "stable_key": {"type": "string"}},
+            "properties": {**optional_workspace_properties(), "stable_key": {"type": "string"},
+                           "verbose": {"type": "boolean", "default": False, "description": "Every stored field, as JSON."}},
             "required": ["stable_key"],
         },
     },
@@ -1884,7 +1944,9 @@ TOOLS: dict[str, dict[str, Any]] = {
 
 
 def compact_response(payload: Any) -> str:
-    """Tool results go back to the model as compact JSON text."""
+    """Tool results go back to the model as they are when worded, else as compact JSON text."""
+    if isinstance(payload, str):
+        return payload
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
 
 

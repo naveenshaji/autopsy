@@ -115,6 +115,62 @@ def caller_from_request(request: dict[str, Any] | None, *, include_environment: 
     return fields
 
 
+def project_of(folder: str | Path) -> str:
+    """The project a folder belongs to: its repository's name (a worktree's main repository),
+    else the folder's own. Someone's home folder is no project."""
+    try:
+        here = Path(folder).expanduser()
+        home = Path.home()
+        for parent in (here, *here.parents):
+            if parent == home or parent == parent.parent:
+                break
+            marker = parent / ".git"
+            if marker.is_dir():
+                return parent.name
+            if marker.is_file():
+                target = marker.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+                main, inside, _rest = target.partition("/.git/worktrees/")
+                return Path(main).name if inside else parent.name
+        return "" if here in (home, Path(here.anchor)) else here.name
+    except OSError:
+        return ""
+
+
+def current_project() -> str:
+    explicit = str(os.environ.get("AUTOPSY_CLIENT_PROJECT") or "").strip()
+    try:
+        return explicit or project_of(Path.cwd())
+    except OSError:
+        return ""
+
+
+def caller_origin() -> dict[str, str]:
+    """What the caller is working on: a host's ``area`` for it and its ``project`` folder."""
+    fields = {"area": str(os.environ.get("AUTOPSY_CLIENT_AREA") or "").strip(), "project": current_project()}
+    return {key: value for key, value in fields.items() if value}
+
+
+def origin_from_request(request: dict[str, Any] | None) -> dict[str, str]:
+    """``caller_origin`` as a client sent it (``project`` in a recall already means a filter)."""
+    fields = {"area": str((request or {}).get("area") or "").strip(),
+              "project": str((request or {}).get("caller_project") or "").strip()}
+    return {key: value for key, value in fields.items() if value}
+
+
+def recorded_areas(days: float = 180) -> dict[str, dict[str, str]]:
+    """Which area each session, and each note's author, worked in, as far as past events say."""
+    areas: dict[str, dict[str, str]] = {"sessions": {}, "notes": {}}
+    for event in read_events(days=days):
+        area = str(event.get("area") or "")
+        if not area:
+            continue
+        if event.get("session"):
+            areas["sessions"][str(event["session"])] = area
+        if event.get("event") == "write" and event.get("key"):
+            areas["notes"][str(event["key"])] = area
+    return areas
+
+
 def new_recall_id() -> str:
     return "r-" + uuid.uuid4().hex[:12]
 

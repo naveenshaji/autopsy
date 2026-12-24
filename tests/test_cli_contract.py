@@ -3263,9 +3263,12 @@ class AutopsyCLIContractTests(unittest.TestCase):
             def query(self, query, params=None):
                 if "MATCH (guard:AutopsyMemoryGuard" in query:
                     return Result([[3]])
+                if "MATCH (node:MemoryNode)" in query and "$ids" not in query:
+                    return Result([[7]])
                 if "MATCH (node:MemoryNode)" in query:
                     return Result([
                         [
+                            7,
                             1,
                             "graph-note:salvage",
                             "decision",
@@ -3283,6 +3286,7 @@ class AutopsyCLIContractTests(unittest.TestCase):
                             "",
                             "",
                             "{}",
+                            [["session_role", "exchange"]],
                         ]
                     ])
                 return Result([])
@@ -3341,6 +3345,7 @@ class AutopsyCLIContractTests(unittest.TestCase):
             self.assertEqual(payload["salvage"]["export"]["guard_state"]["sidecar_generation"], 7)
             self.assertEqual(exported["counts"]["items"], 1)
             self.assertEqual(exported["items"][0]["stable_key"], "graph-note:salvage")
+            self.assertEqual(exported["items"][0]["properties"], {"session_role": "exchange"})
             self.assertEqual(exported["salvage"]["guard_state"]["sidecar_generation"], 7)
 
         self.assertEqual(shutdown_events, [{"nosave": True, "save": False, "now": True, "force": True}])
@@ -3408,9 +3413,12 @@ class AutopsyCLIContractTests(unittest.TestCase):
             def query(self, query, params=None):
                 if "MATCH (guard:AutopsyMemoryGuard" in query:
                     return Result([[5]])
+                if "MATCH (node:MemoryNode)" in query and "$ids" not in query:
+                    return Result([[7]])
                 if "MATCH (node:MemoryNode)" in query:
                     return Result([
                         [
+                            7,
                             1,
                             "graph-note:auto-salvage",
                             "attempt",
@@ -3428,6 +3436,7 @@ class AutopsyCLIContractTests(unittest.TestCase):
                             "",
                             "",
                             "{}",
+                            [["session_role", "exchange"]],
                         ]
                     ])
                 return Result([])
@@ -3490,6 +3499,7 @@ class AutopsyCLIContractTests(unittest.TestCase):
             self.assertTrue(payload["salvage"]["automatic_on_confirmed_repair"])
             self.assertTrue(payload["salvage"]["export"]["closed_with_nosave"])
             self.assertEqual(exported["items"][0]["stable_key"], "graph-note:auto-salvage")
+            self.assertEqual(exported["items"][0]["properties"], {"session_role": "exchange"})
             self.assertEqual(exported["salvage"]["guard_state"]["sidecar_generation"], 14)
             self.assertEqual(manifest["salvage"]["export"]["written"], str(salvage_path))
             self.assertFalse(lite_path.exists())
