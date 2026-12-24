@@ -596,7 +596,9 @@ STRUCTURAL_EDGE_TYPES = (
 
 def fail(message: str, code: int = 1) -> None:
     print(message, file=sys.stderr)
-    raise SystemExit(code)
+    stop = SystemExit(code)
+    stop.message = message   # for the worker, whose caller doesn't see stderr
+    raise stop
 
 
 class MissingRelationTargetsError(ValueError):
@@ -4800,6 +4802,7 @@ def refresh_activity_snapshot(
 
 def build_graph_item_detail_payload(graph, *, tool, workspace: dict[str, Any], stable_key: str) -> dict[str, Any]:
     item = fetch_item(graph, stable_key)
+    transcript = session_transcript_path(graph, item)
     return {
         "workspace": tool.workspace_payload(workspace),
         "item": {
@@ -4819,6 +4822,7 @@ def build_graph_item_detail_payload(graph, *, tool, workspace: dict[str, Any], s
             "pinLabel": str(item.get("pin_label") or "") or None,
             "pinReason": str(item.get("pin_reason") or "") or None,
             "memoryBlock": core_memory_block_from_item(item) or None,
+            **({"transcript": transcript} if transcript else {}),
         },
     }
 
@@ -5655,6 +5659,7 @@ def repository_title_for_root(root_path: str) -> str:
     return Path(normalized).name or normalized
 
 
+@coalesce_guard_saves
 def update_memory_node(
     graph,
     *,
@@ -5926,12 +5931,22 @@ def workspace_stable_key(workspace: dict[str, Any]) -> str:
 def ensure_workspace_node(graph, workspace: dict[str, Any], *, timestamp: str, origin: str) -> str:
     record = dict(workspace)
     stable_key = workspace_stable_key(record)
+    label = str(record.get("title") or record.get("name") or Path(stable_key).name or "Workspace")
+    summary = str(record.get("root_path") or stable_key)
+    # The worker comes by here before every request that finds its context a few seconds old, reads
+    # included, and each write saves the whole database: write only what is new.
+    known = result_rows(graph.query(
+        "MATCH (node:MemoryNode {stable_key: $stable_key}) RETURN node.kind, node.label, node.summary LIMIT 1",
+        params={"stable_key": stable_key},
+    ))
+    if known and list(known[0][:3]) == ["workspace", label, summary]:
+        return stable_key
     upsert_memory_node(
         graph,
         kind="workspace",
         stable_key=stable_key,
-        label=str(record.get("title") or record.get("name") or Path(stable_key).name or "Workspace"),
-        summary=str(record.get("root_path") or stable_key),
+        label=label,
+        summary=summary,
         detail_content="",
         confidence=1.0,
         source_kind="autopsy_workspace",
@@ -6792,7 +6807,8 @@ def build_import_claude_code_payload(
     planned: list[dict[str, Any]] = []
     for exchange in exchanges:
         key = claude_code_sessions.exchange_stable_key(session_id, str(exchange["uuid"]), harness)
-        status = "unchanged" if existing.get(key) == exchange["sha"] else ("updated" if key in existing else "new")
+        # (one without a digest was cut off before all of it was written)
+        status = "unchanged" if existing.get(key) == exchange["sha"] else ("updated" if existing.get(key) else "new")
         planned.append({"stable_key": key, "status": status, "exchange": exchange})
     changed = [item for item in planned if item["status"] != "unchanged"]
 
@@ -6869,6 +6885,7 @@ def build_import_claude_code_payload(
         **({"area": area} if area else {}),
     }
     if not changed and not surplus and stored.get("text") == session_detail and stored.get("metadata") == normalize_memory_metadata(session_metadata):
+        payload["unchanged"] = True
         payload["embeddings"] = {"embedded": 0, "pending": None}
         payload["imported"] = {"session_node": session_key, "event_nodes": 0, "timestamp": timestamp}
         payload["workflow"] = {"status": "ok", "complete": True, "next_step": "done",
@@ -6895,7 +6912,9 @@ def build_import_claude_code_payload(
         timestamp=ended,
         origin=origin,
         tags=tags,
-        metadata=session_metadata,
+        # its format and area hold for the whole conversation, so they are set when all of it is
+        # written (at the end): an import cut off partway is then taken up again
+        metadata={**session_metadata, "format": int((stored.get("metadata") or {}).get("format") or 0), "area": stored_area},
     )
     graph.query(
         """
@@ -6970,8 +6989,7 @@ def build_import_claude_code_payload(
                 node.session_event_timestamp = $started,
                 node.session_role = $role,
                 node.session_event_type = $role,
-                node.session_source = $harness,
-                node.session_event_sha = $sha
+                node.session_source = $harness
             """ + (", node.created_at = $started" if item["status"] == "new" else ""),
             params={
                 "stable_key": event_key,
@@ -6979,7 +6997,6 @@ def build_import_claude_code_payload(
                 "session_index": int(exchange.get("index") or 0),
                 "started": exchange_started,
                 "role": claude_code_exchange_role(exchange),
-                "sha": str(exchange.get("sha") or ""),
                 "harness": harness,
             },
         )
@@ -7007,11 +7024,19 @@ def build_import_claude_code_payload(
                 upsert_structural_edge(graph, from_stable_key=event_key, to_stable_key=previous_key, relation="follows", timestamp=timestamp, origin=origin)
             upsert_structural_edge(graph, from_stable_key=event_key, to_stable_key=repo_key or workspace_key,
                                    relation="about" if repo_key else "belongs_to", timestamp=timestamp, origin=origin)
+        graph.query(   # last: what an interruption leaves without it is written again
+            "MATCH (node:MemoryNode {stable_key: $stable_key}) SET node.session_event_sha = $sha",
+            params={"stable_key": event_key, "sha": str(exchange.get("sha") or "")},
+        )
     invalidate_graph_caches(graph)
     try:
         payload["embeddings"] = embed_pending_items(graph, load_embeddings_config(Path(workspace["root_path"])))
     except Exception as exc:  # vectors are an optimisation; never fail the import
         payload["embeddings"] = {"embedded": 0, "error": str(exc)}
+    graph.query(
+        "MATCH (node:MemoryNode {stable_key: $stable_key}) SET node.memory_metadata = $metadata",
+        params={"stable_key": session_key, "metadata": serialize_memory_metadata(session_metadata)},
+    )
     payload["imported"] = {
         "session_node": session_key,
         "event_nodes": len(changed),
@@ -7219,6 +7244,8 @@ def build_upgrade_memory_payload(
                 failed.append({"stable_key": conversation["stable_key"], "error": str(exc)})
             if progress and (number % 25 == 0 or number == len(waiting)):
                 progress(f"{number} of {len(waiting)} conversations")
+        while embed_pending_items(graph, config).get("pending"):   # what one round of an import left
+            pass
     left = len(waiting) - done["conversations"]
     payload["done"], payload["failed"] = done, failed[:25]
     payload["workflow"] = {"status": "ok" if not failed else "partial", "complete": not left, "next_step": "done" if not left else "apply",
@@ -16599,7 +16626,11 @@ def cmd_item(args: argparse.Namespace) -> None:
         raise SystemExit(2)
     log_open(node, surface="cli")
     payload = build_item_payload(graph, tool=tool, workspace=workspace, stable_key=args.stable_key)
-    print(json.dumps(payload, indent=2))
+    if str(getattr(args, "format", "json") or "json") == "text":
+        from autopsy_memory import mcp_bridge
+
+        payload = mcp_bridge.item_text(payload)
+    print(payload if isinstance(payload, str) else json.dumps(payload, indent=2))
 
 
 def cmd_feedback(args: argparse.Namespace) -> None:
@@ -16727,7 +16758,7 @@ def cmd_import_session(args: argparse.Namespace) -> None:
         dry_run=bool(getattr(args, "dry_run", False)),
         repository_root_path=repository_scope_path_from_args(args),
     )
-    if not bool(getattr(args, "dry_run", False)) and str((payload.get("workflow") or {}).get("status") or "") == "ok":
+    if not payload.get("dry_run") and not payload.get("unchanged") and str((payload.get("workflow") or {}).get("status") or "") == "ok":
         attach_write_ack_after_write(payload, graph, stable_key=payload_written_stable_key(payload), operation="import_session")
         attach_auto_backup_after_write(payload, graph, workspace, reason="import_session")
     print_write_payload(payload)

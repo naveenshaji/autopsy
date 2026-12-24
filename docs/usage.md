@@ -45,10 +45,10 @@ Over MCP, `autopsy_memory_feedback` takes one `stable_key`, `rating` and
 `note`, or several at once in `items`. One call with several ratings saves the
 database once; separate calls save it once each.
 
-Ratings are stored on the memory too. Recall uses them as a small nudge: each
-net useful rating adds 0.05 to a moment's score (at most 0.1), each net not
-useful rating takes 0.05 away (at most 0.15). Scores run from about 0.6 to 3,
-so ratings reorder close results but never hide a strong match.
+Ratings are stored on the memory too. [Recall](recall.md) uses them as a small
+nudge: a net useful rating raises a memory's estimated usefulness by up to 0.1,
+net not useful ones lower it by up to 0.15. They reorder close results but don't
+hide a strong match.
 
 ## Where events are kept
 

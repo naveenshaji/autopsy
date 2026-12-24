@@ -33,7 +33,7 @@ NOTE_KINDS = ("decision", "observation", "procedure", "attempt", "preference", "
 CONVERSATION_KINDS = frozenset({"passage", "timeline_event"})
 
 SEARCH_FLOOR = 0.4
-UNASKED_FLOOR = 0.6
+UNASKED_FLOOR = 0.5
 
 # Candidates of each sort that reach the cross-encoder.
 NOTE_CANDIDATES = 10

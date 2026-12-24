@@ -1467,6 +1467,8 @@ def handle_memory_import_session(payload: dict) -> dict:
             repository_root_path=str(request.get('repository_root_path') or request.get('repo') or '') or None,
             area=str(request.get('area') or ''),
         )
+        if response.get('unchanged'):   # nothing was written: nothing to snapshot or back up
+            return response
         if not bool(request.get('dry_run')) and str((response.get('workflow') or {}).get('status') or '') == 'ok':
             module.refresh_activity_snapshot(graph, tool=tool, workspace=workspace)
             attach_auto_backup_after_worker_write(module, response, graph, workspace, reason='worker_import_session', operation='import_session')
@@ -2036,6 +2038,8 @@ class Handler(BaseHTTPRequestHandler):
             self._write_json(404, {'error': 'not found'})
         except Exception as exc:
             self._write_json(500, {'error': str(exc)})
+        except SystemExit as exc:   # cli.fail(), as for a transcript that isn't there
+            self._write_json(400, {'error': str(getattr(exc, 'message', '') or f'the operation stopped with exit code {exc.code}')})
 
 
 def main():

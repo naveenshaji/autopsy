@@ -281,6 +281,7 @@ More detail: [docs/troubleshooting.md](docs/troubleshooting.md).
 - [Menu bar app](docs/menubar.md)
 - [Homebrew distribution](docs/homebrew.md)
 - [Agent instructions](docs/agent-instructions.md)
+- [Recall: what is kept and what comes first](docs/recall.md)
 - [MCP bridge](docs/mcp.md)
 - [Architecture](docs/architecture.md)
 - [Benchmarks](docs/benchmarks.md)

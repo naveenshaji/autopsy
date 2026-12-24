@@ -98,7 +98,7 @@ The bridge exposes these MCP tools:
 - `autopsy_memory_timeline`
 - `autopsy_memory_neighbors`
 - `autopsy_memory_search`
-- `autopsy_memory_remember` (recall past conversations, passages, and notes by meaning)
+- `autopsy_memory_remember` ([recall](recall.md) notes and past conversations by meaning)
 - `autopsy_memory_create_note`
 - `autopsy_memory_update_item`
 - `autopsy_memory_delete_item`
@@ -111,10 +111,13 @@ Agent-facing details:
   nudge recall ranking.
 - `autopsy_memory_create_note` replies with the new key, kind, title and any
   warnings; pass `verbose: true` for the full stored item.
-- `autopsy_memory_remember` replies carry a `recall_id`.
+- `autopsy_memory_remember` answers in a few lines of text per memory and ends with
+  a `recall_id`. `autopsy_memory_item` answers in text too; pass `verbose: true` for
+  every stored field as JSON.
 - A host can set `AUTOPSY_CLIENT`, `AUTOPSY_CLIENT_SESSION`,
   `AUTOPSY_CLIENT_THREAD`, `AUTOPSY_CLIENT_ROLE` and `AUTOPSY_CLIENT_AREA` on the
-  MCP server it starts for an agent; usage events record them.
+  MCP server it starts for an agent. Usage events record them, and recall prefers
+  memories of the same area.
 
 ## When To Use Raw Falkor MCP
 

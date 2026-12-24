@@ -546,6 +546,7 @@ def build_parser(
     item_parser = subparsers.add_parser("item", parents=[common], help="Fetch one graph item from Falkor memory.")
     item_parser.add_argument("stable_key")
     item_parser.add_argument("--current-only", action="store_true", help="Accepted for compatibility; Falkor reads the current graph by default.")
+    item_parser.add_argument("--format", choices=["text", "json"], default="text", help="text (default) reads well; json has every stored field.")
     item_parser.set_defaults(func=handlers.item)
 
     neighbors_parser = subparsers.add_parser("neighbors", parents=[common], help="Fetch graph neighbors from Falkor memory.")

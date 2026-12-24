@@ -1,3 +1,3 @@
 """Autopsy local-first memory layer."""
 
-__version__ = "0.1.40"
+__version__ = "0.2.0"

@@ -1063,7 +1063,7 @@ def item_text(payload: dict[str, Any]) -> Any:
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     kind = {"timeline_event": "conversation", "timeline": "conversation", "memory_note": "note"}.get(
         str(item.get("kind") or ""), str(item.get("kind") or "memory").replace("_", " "))
-    created = str(metadata.get("started") or item.get("createdAt") or item.get("created_at") or "")
+    created = str(metadata.get("started") or item.get("createdAt") or item.get("updatedAt") or "")
     head = [kind, str(metadata.get("session_title") or ""), str(metadata.get("project") or metadata.get("area") or ""), created[:16].replace("T", " ")]
     lines = [str(item.get("title") or ""), " · ".join(part for part in head if part)]
     expired = str(item.get("expiredAt") or item.get("expired_at") or "")

@@ -192,6 +192,18 @@ class EmbeddedMemoryTests(unittest.TestCase):
         with mock.patch.object(cli, "upsert_memory_node", lambda *args, **kwargs: writes.append(kwargs)):
             again = self.bring_in(TRANSCRIPT)
         self.assertEqual((writes, again["changes"]["unchanged"]), ([], 1))            # nothing changed: nothing written
+        item = lambda: cli.build_graph_item_detail_payload(self.graph, tool=Tool(), workspace=WORKSPACE, stable_key="claude-session:s-1#u1")["item"]
+        self.assertEqual(item()["transcript"], str(self.path.resolve()))              # every step is still to be found
+        self.path.unlink()
+        self.assertNotIn("transcript", item())
+
+    def test_an_import_cut_off_partway_is_taken_up_again(self):
+        with mock.patch.object(cli, "write_claude_code_passages", side_effect=RuntimeError("cut off")), self.assertRaises(RuntimeError):
+            self.bring_in(TRANSCRIPT, area="a-shop")
+        self.assertEqual(self.metadata("claude-session:s-1")["format"], 0)            # still waiting for an upgrade
+        self.assertEqual(self.bring_in(TRANSCRIPT, area="a-shop")["changes"]["new"], 1)
+        self.assertEqual([self.metadata("claude-session:s-1")[field] for field in ("format", "area")], [cli.claude_code_sessions.FORMAT_VERSION, "a-shop"])
+        self.assertTrue(self.bring_in(TRANSCRIPT, area="a-shop")["unchanged"])
 
     def test_a_long_exchange_has_passages_until_it_is_short_again(self):
         self.bring_in([said("u1", 0, "user", "Zebracorn?"), said("a1", 1, "assistant", "\n\n".join(f"Part {n}. " + "word " * 100 for n in range(4)))])
@@ -289,6 +301,15 @@ class EmbeddedMemoryTests(unittest.TestCase):
         self.assertEqual(note["properties"]["feedback_score"], 2.0)
         self.assertNotIn("embedding", note["properties"])
         self.assertEqual([(edge["from"], edge["to"], edge["fact_text"]) for edge in paged["relations"]], [("graph-note:1", "graph-note:2", "one supports two")])
+
+    def test_looking_at_a_known_workspace_writes_nothing(self):
+        cli.sync_workspace_payload(self.graph, workspace=WORKSPACE)
+        writes = []
+        with mock.patch.object(cli, "upsert_memory_node", lambda *args, **kwargs: writes.append(kwargs)):
+            cli.sync_workspace_payload(self.graph, workspace=WORKSPACE)
+            self.assertEqual(writes, [])
+            cli.sync_workspace_payload(self.graph, workspace={**WORKSPACE, "title": "Renamed"})
+        self.assertEqual([write["label"] for write in writes], ["Renamed"])
 
     def test_the_command_prints_text_unless_asked_for_json(self):
         args = mock.Mock(query="zebracorn", limit=5, project="", exclude_session="", min_similarity=None, min_usefulness=None, format="text")

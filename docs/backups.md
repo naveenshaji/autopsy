@@ -23,6 +23,7 @@ disk. After each new backup it keeps:
 | One per week | last 8 weeks that have a backup |
 | One per month | last 6 months that have a backup |
 | Made by you with `autopsy backup`, or by `repair-ids` | newest 10 |
+| Made by `upgrade-memory` | the one from before the first change, for good |
 
 One backup can fill several of these slots. On top of that, no backup older than
 180 days is kept, and all of them together may use 2 GB. Over 2 GB, Autopsy first
