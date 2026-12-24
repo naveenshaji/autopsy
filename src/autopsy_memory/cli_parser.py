@@ -48,6 +48,7 @@ class CommandHandlers:
     import_session: CommandHandler
     remember: CommandHandler
     repair_ids: CommandHandler
+    upgrade_memory: CommandHandler
     consolidate_session: CommandHandler
     observe: CommandHandler
     item: CommandHandler
@@ -502,11 +503,21 @@ def build_parser(
 
     remember_parser = subparsers.add_parser("remember", parents=[common], help="Recall what was said or seen, by meaning (conversations, passages, notes).")
     remember_parser.add_argument("query", help="What to remember, in plain words.")
-    remember_parser.add_argument("--limit", type=int, default=6, help="Maximum moments to return.")
+    remember_parser.add_argument("--limit", type=int, default=5, help="Maximum moments to return.")
+    remember_parser.add_argument("--format", choices=("text", "json"), default="text", help="text (default) reads in a few lines per memory; json has every field.")
     remember_parser.add_argument("--project", default="", help="Only moments from this project (folder name).")
     remember_parser.add_argument("--exclude-session", default="", help="Skip one session's own memories (its stable key).")
     remember_parser.add_argument("--min-similarity", type=float, default=None, help="Similarity floor (default 0.55).")
+    remember_parser.add_argument("--min-usefulness", type=float, default=None, help="Leave out memories less likely than this to help, 0 to 1 (default 0.4).")
     remember_parser.set_defaults(func=handlers.remember)
+
+    upgrade_memory_parser = subparsers.add_parser(
+        "upgrade-memory", parents=[common],
+        help="Bring conversations stored by an earlier version to the current, smaller format.",
+    )
+    upgrade_memory_parser.add_argument("--apply", action="store_true", help="Do it (takes a backup first; can be stopped and run again). Without it, only say what is waiting.")
+    upgrade_memory_parser.add_argument("--limit", type=int, default=0, help="At most this many conversations in this run.")
+    upgrade_memory_parser.set_defaults(func=handlers.upgrade_memory)
 
     repair_ids_parser = subparsers.add_parser(
         "repair-ids", parents=[common],
@@ -535,6 +546,7 @@ def build_parser(
     item_parser = subparsers.add_parser("item", parents=[common], help="Fetch one graph item from Falkor memory.")
     item_parser.add_argument("stable_key")
     item_parser.add_argument("--current-only", action="store_true", help="Accepted for compatibility; Falkor reads the current graph by default.")
+    item_parser.add_argument("--format", choices=["text", "json"], default="text", help="text (default) reads well; json has every stored field.")
     item_parser.set_defaults(func=handlers.item)
 
     neighbors_parser = subparsers.add_parser("neighbors", parents=[common], help="Fetch graph neighbors from Falkor memory.")

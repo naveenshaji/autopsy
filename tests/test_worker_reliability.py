@@ -139,6 +139,15 @@ class WorkerRequestReliabilityTests(unittest.TestCase):
         self.assertEqual(handler.server.active_requests, 0)
         handler._write_json.assert_called_once_with(500, {"error": "failed request"})
 
+    def test_an_operation_that_gives_up_still_answers_with_its_reason(self):
+        worker = load_worker_module()
+        handler = self.make_handler(worker)
+        stop = SystemExit(2)
+        stop.message = "transcript not found"
+        with mock.patch.object(worker, "handle_memory_consult", side_effect=stop):
+            handler.do_POST()
+        handler._write_json.assert_called_once_with(400, {"error": "transcript not found"})
+
     def test_idle_shutdown_rechecks_request_that_started_after_monitor_check(self):
         worker = load_worker_module()
         handler = self.make_handler(worker)

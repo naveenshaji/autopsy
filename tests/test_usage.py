@@ -179,12 +179,6 @@ class FeedbackParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cli.feedback_items_from_request({"stable_key": "k:1", "rating": "great"})
 
-    def test_feedback_nudges_rank_within_bounds(self):
-        self.assertEqual(cli.remember_feedback_adjustment(0), 0)
-        self.assertAlmostEqual(cli.remember_feedback_adjustment(1), 0.05)
-        self.assertAlmostEqual(cli.remember_feedback_adjustment(10), 0.1)
-        self.assertAlmostEqual(cli.remember_feedback_adjustment(-10), -0.15)
-
 
 class McpFeedbackTests(unittest.TestCase):
     def capture(self, arguments, environment=None):
@@ -326,39 +320,12 @@ class EmbeddedGraphTests(UsageDirTestCase):
             self.assertLessEqual(saves() - before, 1)
         self.assertEqual([row["stable_key"] for row in result["rated"]], ["graph-note:a", "graph-note:b", "graph-note:c"])
         self.assertEqual(result["missing"], ["graph-note:gone"])
-        scores = cli.remember_feedback_scores(raw, ["graph-note:a", "graph-note:c", "graph-note:none"])
-        self.assertEqual(scores, {"graph-note:a": 1.0, "graph-note:c": -1.0})
+        facts = cli.remember_moment_facts(raw, ["graph-note:a", "graph-note:c", "graph-note:none"])
+        self.assertEqual({key: fact["rating"] for key, fact in facts.items()}, {"graph-note:a": 1.0, "graph-note:c": -1.0})
         events = self.events()
         self.assertEqual([event["key"] for event in events], ["graph-note:a", "graph-note:b", "graph-note:c"])
         self.assertTrue(all(event["session"] == "claude-session:me" and event["origin"] == "note" for event in events))
         self.assertEqual(events[2]["reason"], "stale")
-
-    def test_recall_drops_a_report_when_the_workers_own_exchange_is_there(self):
-        graph = self.client.select_graph("reports")
-        cli.ensure_runtime_indexes(graph)
-        body = "Released zebracorn 0.2: the zebracorn importer keeps reports apart."
-
-        def exchange(entity_id, key, title, started, ended, role, text):
-            cli.create_memory_node(graph, entity_id=entity_id, kind="timeline_event", stable_key=key, label=text.splitlines()[0][:100],
-                                   summary=text[:200], detail_content=text, confidence=0.86, source_kind="claude-code",
-                                   created_at=started, updated_at=ended, origin="unit", tags=[],
-                                   metadata={"source": "claude-code", "session_title": title, "role": role, "started": started, "ended": ended})
-            graph.query("MATCH (n:MemoryNode {stable_key: $key}) SET n.session_role = $role", params={"key": key, "role": role})
-
-        exchange(1, "claude-session:worker#1", "ContextOS · Zebracorn release", "2026-12-06T01:00:00Z", "2026-12-06T01:20:00Z",
-                 "exchange", f"User: release zebracorn\n\nClaude: {body}")
-        exchange(2, "claude-session:orchestrator#1", "ContextOS · Autopsy", "2026-12-06T01:21:00Z", "2026-12-06T01:21:00Z",
-                 "report", f"Report from worker “Zebracorn release” (finished a turn):\n{body}")
-        exchange(3, "claude-session:orchestrator#2", "ContextOS · Autopsy", "2026-12-07T09:00:00Z", "2026-12-07T09:00:00Z",
-                 "report", f"Report from worker “Zebracorn release” (finished a turn):\nA later zebracorn turn: {body}")
-        config = {"enabled": False, "reranker": {"enabled": False}}
-        payload = cli.build_remember_payload(graph, tool=Tool(), workspace=WORKSPACE, config=config, query="zebracorn importer reports", limit=6)
-        keys = [result["stable_key"] for result in payload["results"]]
-        self.assertIn("claude-session:worker#1", keys)
-        self.assertNotIn("claude-session:orchestrator#1", keys)  # the same turn, told twice
-        self.assertIn("claude-session:orchestrator#2", keys)      # a turn the worker's exchange does not cover
-        self.assertEqual(next(result for result in payload["results"] if result["stable_key"] == "claude-session:orchestrator#2")["role"], "report")
-        self.assertNotIn("role", next(result for result in payload["results"] if result["stable_key"] == "claude-session:worker#1"))
 
 
 class ReportRoleTests(unittest.TestCase):
@@ -367,16 +334,35 @@ class ReportRoleTests(unittest.TestCase):
         self.assertEqual(cli.claude_code_exchange_role({"kind": "report"}), "report")
         self.assertEqual(cli.claude_code_exchange_role({"kind": "exchange"}), "exchange")
 
-    def test_a_report_only_duplicates_the_same_workers_turn(self):
-        report = {"role": "report", "text_head": "Report from worker “Dock fix” (finished a turn):\nDone.", "started": "2026-12-06T10:00:00Z"}
-        same_turn = {"role": "exchange", "session_title": "ContextOS · Dock fix", "ended": "2026-12-06T09:58:00Z"}
-        other_worker = {"role": "exchange", "session_title": "ContextOS · Dock", "ended": "2026-12-06T09:58:00Z"}
-        earlier_turn = {"role": "exchange", "session_title": "ContextOS · Dock fix", "ended": "2026-12-06T08:00:00Z"}
-        self.assertTrue(cli.report_duplicates_worker_exchange(report, [report, same_turn]))
-        self.assertFalse(cli.report_duplicates_worker_exchange(report, [report, other_worker, earlier_turn]))
-        naive = dict(same_turn, ended="2026-12-06T09:58:00")
-        self.assertTrue(cli.report_duplicates_worker_exchange(report, [naive]))
+    def test_a_hosts_report_has_its_own_origin(self):
         self.assertEqual(usage.item_origin("timeline_event", "claude-code", "ContextOS · Autopsy", "report"), "contextos-report")
+
+
+class CallerOriginTests(unittest.TestCase):
+    def test_a_folder_belongs_to_its_repository_and_a_worktree_to_the_main_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "shop" / ".git" / "worktrees" / "fix").mkdir(parents=True)
+            (root / "shop" / "src").mkdir()
+            (root / "trees" / "fix").mkdir(parents=True)
+            (root / "trees" / "fix" / ".git").write_text(f"gitdir: {root}/shop/.git/worktrees/fix\n")
+            (root / "plain").mkdir()
+            with mock.patch.object(usage.Path, "home", return_value=root / "home"):
+                for project_of in (usage.project_of, lambda path: self.from_bridge(path)):
+                    self.assertEqual(project_of(root / "shop" / "src"), "shop")
+                    self.assertEqual(project_of(root / "trees" / "fix"), "shop")
+                    self.assertEqual(project_of(root / "plain"), "plain")
+                    self.assertEqual(project_of(root / "home"), "")
+
+    def from_bridge(self, folder):
+        with mock.patch.object(mcp_bridge.Path, "cwd", return_value=folder), mock.patch.dict(os.environ, {"AUTOPSY_CLIENT_PROJECT": ""}):
+            (folder).mkdir(exist_ok=True)
+            return mcp_bridge.caller_project()
+
+    def test_requests_carry_area_and_project_apart_from_the_filter(self):
+        self.assertEqual(usage.origin_from_request({"area": "a-1", "caller_project": "shop", "project": "only-this"}),
+                         {"area": "a-1", "project": "shop"})
+        self.assertEqual(usage.origin_from_request({}), {})
 
 
 if __name__ == "__main__":

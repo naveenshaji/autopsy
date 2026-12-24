@@ -107,7 +107,8 @@ autopsy import-session ~/.claude/projects/<project>/<session>.jsonl --source cla
 autopsy remember "what did we decide about the release process"
 ```
 
-Re-importing a growing transcript only rewrites the exchanges that changed.
+Re-importing a growing transcript only rewrites the exchanges that changed. See
+[recall](recall.md) for what is kept and how results are chosen.
 
 ## The memory worker
 
