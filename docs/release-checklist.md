@@ -24,7 +24,8 @@ Use this checklist before tagging or publishing Autopsy Memory.
 - `autopsy benchmark --sample-size 5 --include-sync` passes before any health claim.
 - `autopsy activity --limit 3` returns valid JSON for lightweight UI clients.
 - `./scripts/install-matrix-check.sh` passes inside the release-check virtual environment.
-- GitHub Actions `release-check` passes on Ubuntu for Python 3.12 and 3.13, and on macOS with Python 3.12.
+- GitHub Actions `release-check` passes on Ubuntu for Python 3.12 and 3.13.
+- GitHub Actions `mac` passes: `scripts/mac-check.sh` with `release` (Python 3.12), `homebrew-formula` and `homebrew-current-source`. It runs on the project's own Mac, and on GitHub's for pull requests from forks and Dependabot.
 - GitHub Actions `linux-install` passes: `scripts/install-global.sh` installs CPU-only torch and `autopsy install --smoke-test` passes on Ubuntu 24.04.
 - `autopsy menubar --print-path` resolves the installed menu bar app source.
 - `autopsy menubar --launch-agent-status` reports LaunchAgent state without writing.
@@ -34,8 +35,6 @@ Use this checklist before tagging or publishing Autopsy Memory.
 - `brew audit --formula --strict naveenshaji/autopsy/autopsy-memory` passes against a local tap copy.
 - `brew fetch --formula --deps naveenshaji/autopsy/autopsy-memory` verifies the public tag and resource checksums.
 - `./scripts/homebrew-current-check.sh` passes against a generated current-checkout formula.
-- GitHub Actions `homebrew-formula` passes on `macos-15`.
-- GitHub Actions `homebrew-current-source` passes on `macos-15`.
 
 ## Packaging
 

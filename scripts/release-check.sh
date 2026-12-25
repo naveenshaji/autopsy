@@ -18,6 +18,7 @@ sh -n scripts/install-release.sh
 sh -n scripts/menubar-check.sh
 sh -n scripts/install-matrix-check.sh
 sh -n scripts/homebrew-current-check.sh
+sh -n scripts/mac-check.sh
 sh -n scripts/lib/python.sh
 test -s scripts/homebrew-constraints.txt
 
