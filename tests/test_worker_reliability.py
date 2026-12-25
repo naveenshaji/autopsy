@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -94,6 +96,36 @@ class WorkerModelCacheReliabilityTests(unittest.TestCase):
                 worker.load_sentence_transformer("test-model", "cpu")
             self.assertIs(worker.load_sentence_transformer("test-model", "cpu"), model)
         self.assertEqual(construct.call_count, 2)
+
+
+class WorkerMemoryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "glibc only")
+    def test_request_threads_share_two_malloc_pools(self):
+        code = """
+import ctypes, sys, tempfile, threading
+from autopsy_memory import worker
+libc = ctypes.CDLL("libc.so.6")
+libc.malloc.restype = ctypes.c_void_p
+worker.use_few_malloc_arenas()
+gate = threading.Barrier(17)
+def request():
+    libc.malloc(50_000)
+    gate.wait()
+threads = [threading.Thread(target=request) for _ in range(16)]
+[thread.start() for thread in threads]
+gate.wait()
+[thread.join() for thread in threads]
+libc.fopen.restype = ctypes.c_void_p
+with tempfile.NamedTemporaryFile() as report:
+    stream = ctypes.c_void_p(libc.fopen(report.name.encode(), b"w"))
+    libc.malloc_info(0, stream)
+    libc.fclose(stream)
+    print(open(report.name).read().count("<heap nr="))
+"""
+        source = str(Path(__file__).resolve().parents[1] / "src")
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": source})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertLessEqual(int(done.stdout), 2)
 
 
 class WorkerRequestReliabilityTests(unittest.TestCase):

@@ -6,6 +6,7 @@ import contextlib
 import functools
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -752,11 +753,14 @@ def load_global_memory_settings() -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def coalesce_guard_saves(func):
+def coalesce_guard_saves(func=None, *, seconds: float | None = None):
     """Decorator: run ``func(graph, ...)`` with the guard's saves coalesced (see GuardedFalkorGraph)."""
+    if func is None:
+        return functools.partial(coalesce_guard_saves, seconds=seconds)
+
     @functools.wraps(func)
     def wrapper(graph, *args, **kwargs):
-        with coalesced_guard_saves(graph):
+        with coalesced_guard_saves(graph, seconds or MEMORY_GUARD_COALESCE_SECONDS):
             return func(graph, *args, **kwargs)
     return wrapper
 
@@ -5738,7 +5742,9 @@ def upsert_memory_node(
     origin: str,
     tags: list[str] | tuple[str, ...] | str | None = None,
     metadata: Any = None,
+    new_entity_id: int | None = None,
 ) -> int:
+    """Write a memory; ``new_entity_id`` is one the caller reserved, for when it is new."""
     existing = lookup_node_by_stable_key(graph, stable_key)
     if existing is not None:
         update_memory_node(
@@ -5756,7 +5762,7 @@ def upsert_memory_node(
             metadata=metadata,
         )
         return int(existing["entity_id"])
-    entity_id = next_entity_id(graph)
+    entity_id = next_entity_id(graph) if new_entity_id is None else int(new_entity_id)
     create_memory_node(
         graph,
         entity_id=entity_id,
@@ -18994,14 +19000,14 @@ def existing_restore_edge_records(graph, stable_keys: list[str]) -> dict[tuple[s
     return records
 
 
-def restore_graph_edge(
-    graph,
+def new_restore_edge(
     edge: dict[str, Any],
     *,
     fact: bool,
     entity_ids: dict[str, int],
     existing_edges: dict[tuple[str, str, str], list[dict[str, Any]]],
-) -> str:
+) -> tuple[str, dict[str, Any]] | None:
+    """An edge to create, as ``(type, row)``, or ``None`` when the graph has it already."""
     edge_label = "FACT_EDGE" if fact else structural_edge_label(edge["relation"])
     fields = {"relation": edge["relation"], "updated_at": edge["timestamp"]}
     if fact:
@@ -19021,26 +19027,36 @@ def restore_graph_edge(
         # edges survive, while rerunning the same restore does not duplicate them.
         if all(candidate.get(name, 0.5 if name == "fact_rating" else "") == value for name, value in fields.items()):
             candidates.pop(index)
-            return "unchanged"
+            return None
     fields.setdefault("created_at", edge["timestamp"])
     fields.setdefault("origin", "restore")
-    fields.update({
-        "edge_id": next_edge_id(graph),
-        "from_entity_id": entity_ids[edge["from"]],
-        "to_entity_id": entity_ids[edge["to"]],
-    })
-    graph.query(
-        f"""
-        MATCH (source:MemoryNode {{stable_key: $from_key}}), (target:MemoryNode {{stable_key: $to_key}})
-        CREATE (source)-[edge:{edge_label}]->(target)
-        SET edge += $properties
-        """,
-        params={"from_key": edge["from"], "to_key": edge["to"], "properties": fields},
-    )
-    return "created"
+    fields.update({"from_entity_id": entity_ids[edge["from"]], "to_entity_id": entity_ids[edge["to"]]})
+    return edge_label, {"from_key": edge["from"], "to_key": edge["to"], "properties": fields}
 
 
-@coalesce_guard_saves
+def create_restore_edges(graph, edges: list[tuple[str, dict[str, Any]]]) -> None:
+    """Create edges many at a time: one by one, each looking up the next free id, took over an hour
+    for a memory of 40,000 items."""
+    if not edges:
+        return
+    by_label: dict[str, list[dict[str, Any]]] = {}
+    for edge_id, (edge_label, row) in enumerate(edges, start=next_edge_id(graph, count=len(edges))):
+        row["properties"]["edge_id"] = edge_id
+        by_label.setdefault(edge_label, []).append(row)
+    for edge_label, rows in by_label.items():
+        for start in range(0, len(rows), 500):
+            graph.query(
+                f"""
+                UNWIND $rows AS row
+                MATCH (source:MemoryNode {{stable_key: row.from_key}}), (target:MemoryNode {{stable_key: row.to_key}})
+                CREATE (source)-[edge:{edge_label}]->(target)
+                SET edge += row.properties
+                """,
+                params={"rows": rows[start:start + 500]},
+            )
+
+
+@coalesce_guard_saves(seconds=30.0)   # cut off, it is simply run again
 def restore_memory_payload(
     graph,
     *,
@@ -19124,6 +19140,7 @@ def restore_memory_payload(
     entity_ids: dict[str, int] = {}
     created_items = 0
     updated_items = 0
+    new_ids = itertools.count(next_entity_id(graph, count=len(items))) if items else iter(())
     for item in items:
         existed = item["stable_key"] in existing_keys
         entity_ids[item["stable_key"]] = upsert_memory_node(
@@ -19139,6 +19156,7 @@ def restore_memory_payload(
             origin="restore",
             tags=item.get("tags") or [],
             metadata=item.get("metadata") or {},
+            new_entity_id=next(new_ids),
         )
         properties = {
             **(item.get("properties") or {}),
@@ -19163,6 +19181,7 @@ def restore_memory_payload(
         if node is not None:
             entity_ids[stable_key] = int(node["entity_id"])
     existing_edges = existing_restore_edge_records(graph, sorted(available_keys))
+    new_edges: list[tuple[str, dict[str, Any]]] = []
     fact_created = 0
     fact_updated = 0
     fact_skipped = 0
@@ -19170,8 +19189,9 @@ def restore_memory_payload(
         if edge["from"] not in entity_ids or edge["to"] not in entity_ids:
             fact_skipped += 1
             continue
-        result = restore_graph_edge(graph, edge, fact=True, entity_ids=entity_ids, existing_edges=existing_edges)
-        if result == "created":
+        new_edge = new_restore_edge(edge, fact=True, entity_ids=entity_ids, existing_edges=existing_edges)
+        if new_edge:
+            new_edges.append(new_edge)
             fact_created += 1
         else:
             fact_updated += 1
@@ -19182,8 +19202,11 @@ def restore_memory_payload(
         if edge["from"] not in entity_ids or edge["to"] not in entity_ids:
             structural_skipped += 1
             continue
-        restore_graph_edge(graph, edge, fact=False, entity_ids=entity_ids, existing_edges=existing_edges)
+        new_edge = new_restore_edge(edge, fact=False, entity_ids=entity_ids, existing_edges=existing_edges)
+        if new_edge:
+            new_edges.append(new_edge)
         structural_upserted += 1
+    create_restore_edges(graph, new_edges)
 
     invalidate_graph_caches(graph)
     report["counts"].update({

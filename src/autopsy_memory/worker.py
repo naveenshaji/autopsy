@@ -2042,7 +2042,20 @@ class Handler(BaseHTTPRequestHandler):
             self._write_json(400, {'error': str(getattr(exc, 'message', '') or f'the operation stopped with exit code {exc.code}')})
 
 
+def use_few_malloc_arenas() -> None:
+    """glibc gives every few threads a pool of their own and rarely hands one back. This worker
+    answers each request in a new thread, so its pools grew to over a gigabyte."""
+    if sys.platform != 'linux':
+        return
+    try:
+        import ctypes
+        ctypes.CDLL('libc.so.6').mallopt(-8, 2)   # M_ARENA_MAX
+    except (OSError, AttributeError):
+        pass
+
+
 def main():
+    use_few_malloc_arenas()
     parser = argparse.ArgumentParser()
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=0)
