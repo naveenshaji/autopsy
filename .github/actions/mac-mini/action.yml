@@ -1,0 +1,56 @@
+name: Run on the Mac mini
+description: >-
+  Runs a script of this repository, at this commit, on the project's own Mac,
+  waits for it, prints what it printed and fails if it failed. The Mac isn't a
+  runner of this repository, and only takes commits that are on its branches:
+  a workflow that a pull request from outside changes can't reach it.
+inputs:
+  script:
+    description: The script, from the repository's root, with its arguments
+    required: true
+  key:
+    description: The private key of the GitHub App that may ask the Mac
+    required: true
+  app-id:
+    description: The app's id
+    required: true
+  kind:
+    description: "`test`, or `build` for what is released (another account there, which tests can't touch)"
+    default: test
+  homebrew:
+    description: With a Homebrew of its own on PATH, which it may change
+    default: "false"
+  minutes:
+    description: Stop the script after this many minutes (waiting for the Mac doesn't count)
+    default: "60"
+  out:
+    description: A folder here for the files the script leaves in $MAC_OUT
+    default: ""
+  from-run:
+    description: The `run` of an earlier job, whose files the script finds in $MAC_IN
+    default: ""
+outputs:
+  run:
+    description: The run's number on the Mac's side
+    value: ${{ steps.run.outputs.run }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      run: exec python3 "$GITHUB_ACTION_PATH/mac_mini.py" run
+      env:
+        MAC_MINI_KEY: ${{ inputs.key }}
+        MAC_MINI_APP: ${{ inputs.app-id }}
+        MAC_MINI_SCRIPT: ${{ inputs.script }}
+        MAC_MINI_KIND: ${{ inputs.kind }}
+        MAC_MINI_HOMEBREW: ${{ inputs.homebrew }}
+        MAC_MINI_MINUTES: ${{ inputs.minutes }}
+        MAC_MINI_OUT: ${{ inputs.out }}
+        MAC_MINI_FROM: ${{ inputs.from-run }}
+    - if: cancelled()
+      shell: bash
+      run: exec python3 "$GITHUB_ACTION_PATH/mac_mini.py" cancel
+      env:
+        MAC_MINI_KEY: ${{ inputs.key }}
+        MAC_MINI_APP: ${{ inputs.app-id }}
